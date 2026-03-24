@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Quality Degradation Benchmark</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "@huggingface/transformers": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>Quality Degradation Benchmark</h1>
+  <pre id="log"></pre>
+  <script type="module">
+    const logEl = document.getElementById('log');
+    const print = (msg) => { logEl.textContent += msg + '\n'; };
+
+    // --- Models ---
+    const PREVIEW_EMBED_MODEL = 'Xenova/all-MiniLM-L6-v2';
+    const FULL_EMBED_MODEL = 'Xenova/bge-base-en-v1.5';
+    const PREVIEW_CLS_MODEL = 'Xenova/distilbert-base-uncased-finetuned-sst-2-english';
+    const FULL_CLS_MODEL = 'Xenova/bert-base-uncased-finetuned-sst-2-english';
+
+    // --- Math utilities ---
+
+    function cosineSimilarity(a, b) {
+      let dot = 0, normA = 0, normB = 0;
+      for (let i = 0; i < a.length; i++) {
+        dot += a[i] * b[i];
+        normA += a[i] * a[i];
+        normB += b[i] * b[i];
+      }
+      const denom = Math.sqrt(normA) * Math.sqrt(normB);
+      return denom === 0 ? 0 : dot / denom;
+    }
+
+    function rankArray(arr) {
+      const indexed = arr.map((v, i) => ({ v, i }));
+      indexed.sort((a, b) => a.v - b.v);
+      const ranks = new Array(arr.length);
+      let i = 0;
+      while (i < indexed.length) {
+        let j = i;
+        while (j < indexed.length && indexed[j].v === indexed[i].v) j++;
+        const avgRank = (i + j - 1) / 2 + 1;
+        for (let k = i; k < j; k++) ranks[indexed[k].i] = avgRank;
+        i = j;
+      }
+      return ranks;
+    }
+
+    function pearsonCorrelation(x, y) {
+      const n = x.length;
+      let sumX = 0, sumY = 0;
+      for (let i = 0; i < n; i++) { sumX += x[i]; sumY += y[i]; }
+      const meanX = sumX / n, meanY = sumY / n;
+      let num = 0, denX = 0, denY = 0;
+      for (let i = 0; i < n; i++) {
+        const dx = x[i] - meanX, dy = y[i] - meanY;
+        num += dx * dy;
+        denX += dx * dx;
+        denY += dy * dy;
+      }
+      const denom = Math.sqrt(denX) * Math.sqrt(denY);
+      return denom === 0 ? 0 : num / denom;
+    }
+
+    function spearmanCorrelation(x, y) {
+      return pearsonCorrelation(rankArray(x), rankArray(y));
+    }
+
+    function computeAccuracy(predictions, labels) {
+      let correct = 0;
+      for (let i = 0; i < predictions.length; i++) {
+        if (predictions[i] === labels[i]) correct++;
+      }
+      return correct / predictions.length;
+    }
+
+    function computeF1(predictions, labels, positiveClass = 1) {
+      let tp = 0, fp = 0, fn = 0;
+      for (let i = 0; i < predictions.length; i++) {
+        if (predictions[i] === positiveClass && labels[i] === positiveClass) tp++;
+        else if (predictions[i] === positiveClass && labels[i] !== positiveClass) fp++;
+        else if (predictions[i] !== positiveClass && labels[i] === positiveClass) fn++;
+      }
+      const precision = tp + fp === 0 ? 0 : tp / (tp + fp);
+      const recall = tp + fn === 0 ? 0 : tp / (tp + fn);
+      return precision + recall === 0 ? 0 : 2 * precision * recall / (precision + recall);
+    }
+
+    function labelToInt(label) {
+      if (typeof label === 'number') return label;
+      const s = String(label).toUpperCase();
+      if (s === 'POSITIVE' || s === 'LABEL_1' || s === '1') return 1;
+      return 0;
+    }
+
+    // --- Main benchmark ---
+    try {
+      const startTime = performance.now();
+      const timeline = [];
+
+      print('[0ms] Starting quality degradation benchmark...');
+
+      // Fetch fixtures
+      const [stsbData, sst2Data] = await Promise.all([
+        fetch('/benchmarks/fixtures/stsb-sample.json').then(r => r.json()),
+        fetch('/benchmarks/fixtures/sst2-sample.json').then(r => r.json()),
+      ]);
+      print(`[${(performance.now() - startTime).toFixed(0)}ms] Loaded ${stsbData.length} STS-B pairs, ${sst2Data.length} SST-2 examples`);
+
+      const { pipeline } = await import('@huggingface/transformers');
+      print(`[${(performance.now() - startTime).toFixed(0)}ms] Transformers.js imported`);
+
+      const humanScores = stsbData.map(p => p.score);
+      const trueLabels = sst2Data.map(e => e.label);
+
+      // ===== PREVIEW MODELS =====
+
+      // Preview embedding model
+      print(`Loading preview embedding model: ${PREVIEW_EMBED_MODEL}...`);
+      const previewEmbedPipeline = await pipeline('feature-extraction', PREVIEW_EMBED_MODEL);
+      const previewEmbedReady = (performance.now() - startTime) / 1000;
+      print(`[${(previewEmbedReady * 1000).toFixed(0)}ms] Preview embedding model ready`);
+
+      // Run STS-B with preview embeddings
+      const previewEmbeddings1 = [];
+      const previewEmbeddings2 = [];
+      const previewSims = [];
+      for (let i = 0; i < stsbData.length; i++) {
+        const e1 = await previewEmbedPipeline(stsbData[i].sentence1, { pooling: 'mean', normalize: true });
+        const e2 = await previewEmbedPipeline(stsbData[i].sentence2, { pooling: 'mean', normalize: true });
+        const v1 = Array.from(e1.data);
+        const v2 = Array.from(e2.data);
+        previewEmbeddings1.push(v1);
+        previewEmbeddings2.push(v2);
+        previewSims.push(cosineSimilarity(v1, v2));
+        if ((i + 1) % 50 === 0) print(`  Preview STS-B: ${i + 1}/${stsbData.length}`);
+      }
+      const previewSpearman = spearmanCorrelation(previewSims, humanScores);
+      const previewMeanSim = previewSims.reduce((a, b) => a + b, 0) / previewSims.length;
+      print(`[${(performance.now() - startTime).toFixed(0)}ms] Preview STS-B done: Spearman=${previewSpearman.toFixed(4)}`);
+
+      timeline.push({
+        seconds_since_load: (performance.now() - startTime) / 1000,
+        quality_metric: previewSpearman,
+        model_phase: 'preview',
+        metric_name: 'stsb_spearman',
+      });
+
+      // Dispose preview embedding pipeline
+      if (typeof previewEmbedPipeline.dispose === 'function') previewEmbedPipeline.dispose();
+
+      // Preview classification model
+      let previewClsResults = null;
+      try {
+        print(`Loading preview classification model: ${PREVIEW_CLS_MODEL}...`);
+        const previewClsPipeline = await pipeline('text-classification', PREVIEW_CLS_MODEL);
+        print(`[${(performance.now() - startTime).toFixed(0)}ms] Preview classification model ready`);
+
+        const previewPredictions = [];
+        for (let i = 0; i < sst2Data.length; i++) {
+          const result = await previewClsPipeline(sst2Data[i].sentence);
+          const topLabel = Array.isArray(result) ? result[0] : result;
+          previewPredictions.push(labelToInt(topLabel.label));
+          if ((i + 1) % 50 === 0) print(`  Preview SST-2: ${i + 1}/${sst2Data.length}`);
+        }
+        const previewAccuracy = computeAccuracy(previewPredictions, trueLabels);
+        const previewF1 = computeF1(previewPredictions, trueLabels);
+        print(`[${(performance.now() - startTime).toFixed(0)}ms] Preview SST-2 done: Acc=${previewAccuracy.toFixed(4)}, F1=${previewF1.toFixed(4)}`);
+
+        previewClsResults = {
+          accuracy: previewAccuracy,
+          f1: previewF1,
+          predictions: previewPredictions,
+        };
+
+        timeline.push({
+          seconds_since_load: (performance.now() - startTime) / 1000,
+          quality_metric: previewAccuracy,
+          model_phase: 'preview',
+          metric_name: 'sst2_accuracy',
+        });
+
+        if (typeof previewClsPipeline.dispose === 'function') previewClsPipeline.dispose();
+      } catch (clsErr) {
+        print(`  Preview classification failed: ${clsErr.message} (skipping)`);
+      }
+
+      // ===== FULL MODELS =====
+
+      // Full embedding model
+      print(`Loading full embedding model: ${FULL_EMBED_MODEL}...`);
+      const fullEmbedPipeline = await pipeline('feature-extraction', FULL_EMBED_MODEL);
+      const fullEmbedReady = (performance.now() - startTime) / 1000;
+      print(`[${(fullEmbedReady * 1000).toFixed(0)}ms] Full embedding model ready`);
+
+      // Run STS-B with full embeddings
+      const fullEmbeddings1 = [];
+      const fullSims = [];
+      for (let i = 0; i < stsbData.length; i++) {
+        const e1 = await fullEmbedPipeline(stsbData[i].sentence1, { pooling: 'mean', normalize: true });
+        const e2 = await fullEmbedPipeline(stsbData[i].sentence2, { pooling: 'mean', normalize: true });
+        const v1 = Array.from(e1.data);
+        const v2 = Array.from(e2.data);
+        fullEmbeddings1.push(v1);
+        fullSims.push(cosineSimilarity(v1, v2));
+        if ((i + 1) % 50 === 0) print(`  Full STS-B: ${i + 1}/${stsbData.length}`);
+      }
+      const fullSpearman = spearmanCorrelation(fullSims, humanScores);
+      const fullMeanSim = fullSims.reduce((a, b) => a + b, 0) / fullSims.length;
+      print(`[${(performance.now() - startTime).toFixed(0)}ms] Full STS-B done: Spearman=${fullSpearman.toFixed(4)}`);
+
+      timeline.push({
+        seconds_since_load: (performance.now() - startTime) / 1000,
+        quality_metric: fullSpearman,
+        model_phase: 'full',
+        metric_name: 'stsb_spearman',
+      });
+
+      if (typeof fullEmbedPipeline.dispose === 'function') fullEmbedPipeline.dispose();
+
+      // Full classification model
+      let fullClsResults = null;
+      try {
+        print(`Loading full classification model: ${FULL_CLS_MODEL}...`);
+        const fullClsPipeline = await pipeline('text-classification', FULL_CLS_MODEL);
+        print(`[${(performance.now() - startTime).toFixed(0)}ms] Full classification model ready`);
+
+        const fullPredictions = [];
+        for (let i = 0; i < sst2Data.length; i++) {
+          const result = await fullClsPipeline(sst2Data[i].sentence);
+          const topLabel = Array.isArray(result) ? result[0] : result;
+          fullPredictions.push(labelToInt(topLabel.label));
+          if ((i + 1) % 50 === 0) print(`  Full SST-2: ${i + 1}/${sst2Data.length}`);
+        }
+        const fullAccuracy = computeAccuracy(fullPredictions, trueLabels);
+        const fullF1 = computeF1(fullPredictions, trueLabels);
+        print(`[${(performance.now() - startTime).toFixed(0)}ms] Full SST-2 done: Acc=${fullAccuracy.toFixed(4)}, F1=${fullF1.toFixed(4)}`);
+
+        fullClsResults = {
+          accuracy: fullAccuracy,
+          f1: fullF1,
+          predictions: fullPredictions,
+        };
+
+        timeline.push({
+          seconds_since_load: (performance.now() - startTime) / 1000,
+          quality_metric: fullAccuracy,
+          model_phase: 'full',
+          metric_name: 'sst2_accuracy',
+        });
+
+        if (typeof fullClsPipeline.dispose === 'function') fullClsPipeline.dispose();
+      } catch (clsErr) {
+        print(`  Full classification failed: ${clsErr.message} (skipping)`);
+      }
+
+      // ===== COMPARISON METRICS =====
+
+      // Mean pairwise cosine between preview and full embeddings (for same sentence1 inputs)
+      let meanPairwiseCosine = 0;
+      for (let i = 0; i < previewEmbeddings1.length; i++) {
+        meanPairwiseCosine += cosineSimilarity(previewEmbeddings1[i], fullEmbeddings1[i]);
+      }
+      meanPairwiseCosine /= previewEmbeddings1.length;
+
+      // Agreement rate between preview and full classification
+      let agreementRate = null;
+      if (previewClsResults && fullClsResults) {
+        let agree = 0;
+        for (let i = 0; i < previewClsResults.predictions.length; i++) {
+          if (previewClsResults.predictions[i] === fullClsResults.predictions[i]) agree++;
+        }
+        agreementRate = agree / previewClsResults.predictions.length;
+      }
+
+      // Build results
+      const results = {
+        models: {
+          previewEmbed: PREVIEW_EMBED_MODEL,
+          fullEmbed: FULL_EMBED_MODEL,
+          previewCls: PREVIEW_CLS_MODEL,
+          fullCls: FULL_CLS_MODEL,
+        },
+        datasetSizes: {
+          stsb: stsbData.length,
+          sst2: sst2Data.length,
+        },
+        preview: {
+          stsb: {
+            spearmanRho: previewSpearman,
+            meanCosineSim: previewMeanSim,
+          },
+          sst2: previewClsResults
+            ? { accuracy: previewClsResults.accuracy, f1: previewClsResults.f1 }
+            : null,
+        },
+        full: {
+          stsb: {
+            spearmanRho: fullSpearman,
+            meanCosineSim: fullMeanSim,
+          },
+          sst2: fullClsResults
+            ? { accuracy: fullClsResults.accuracy, f1: fullClsResults.f1 }
+            : null,
+        },
+        comparison: {
+          spearmanDelta: fullSpearman - previewSpearman,
+          meanPairwiseCosine: meanPairwiseCosine,
+          accuracyDelta: (previewClsResults && fullClsResults)
+            ? fullClsResults.accuracy - previewClsResults.accuracy
+            : null,
+          f1Delta: (previewClsResults && fullClsResults)
+            ? fullClsResults.f1 - previewClsResults.f1
+            : null,
+          agreementRate: agreementRate,
+        },
+        timeline: timeline,
+        totalTimeSeconds: (performance.now() - startTime) / 1000,
+      };
+
+      print(`\n--- Results ---`);
+      print(`Preview STS-B Spearman: ${previewSpearman.toFixed(4)}`);
+      print(`Full STS-B Spearman:    ${fullSpearman.toFixed(4)}`);
+      print(`Delta:                  ${(fullSpearman - previewSpearman).toFixed(4)}`);
+      print(`Mean pairwise cosine:   ${meanPairwiseCosine.toFixed(4)}`);
+      if (previewClsResults && fullClsResults) {
+        print(`Preview SST-2 Acc/F1:   ${previewClsResults.accuracy.toFixed(4)} / ${previewClsResults.f1.toFixed(4)}`);
+        print(`Full SST-2 Acc/F1:      ${fullClsResults.accuracy.toFixed(4)} / ${fullClsResults.f1.toFixed(4)}`);
+        print(`Agreement rate:         ${agreementRate.toFixed(4)}`);
+      }
+      print(`Total time: ${results.totalTimeSeconds.toFixed(1)}s`);
+
+      window.__BENCHMARK_RESULTS__ = results;
+    } catch (err) {
+      print(`ERROR: ${err.message}\n${err.stack}`);
+      window.__BENCHMARK_RESULTS__ = { error: err.message };
+    }
+  </script>
+</body>
+</html>

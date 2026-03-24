@@ -1,0 +1,365 @@
+{
+  "project": "progressive-inference.js",
+  "branchName": "ralph/webgpu-progressive-inference",
+  "description": "A custom WebGPU inference engine that runs transformer layers as they arrive from the progressive safetensors loader, paired with early-exit model support so output quality improves in real-time as more layers download.",
+  "userStories": [
+    {
+      "id": "US-101",
+      "title": "WebGPU device initialization and capability detection",
+      "description": "As a developer, I want the library to detect WebGPU availability and acquire a GPU device so that compute shaders can be dispatched.",
+      "acceptanceCriteria": [
+        "Detect navigator.gpu availability; throw clear error with fallback message if absent",
+        "Request adapter with powerPreference: 'high-performance'",
+        "Request device with appropriate limits (maxBufferSize, maxStorageBufferBindingSize)",
+        "Report device limits (max buffer size, max workgroup size) via a capabilities object",
+        "Graceful fallback path: if WebGPU unavailable, caller can fall back to existing Transformers.js adapter",
+        "Unit tests for capability detection (mock navigator.gpu)",
+        "Typecheck passes"
+      ],
+      "priority": 1,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-102",
+      "title": "GPU buffer manager for incremental weight loading",
+      "description": "As a developer, I want a buffer manager that creates and tracks GPU storage buffers as weight tensors arrive so that layers can be dispatched independently.",
+      "acceptanceCriteria": [
+        "uploadTensor(name, data, dtype, shape) creates a GPUBuffer with the tensor data",
+        "Buffers created with GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST",
+        "Manager tracks which tensors are uploaded and can report readiness per logical layer",
+        "isLayerReady(layerName): boolean checks if all tensors for a layer are uploaded",
+        "getBuffer(tensorName): GPUBuffer retrieves a previously uploaded buffer",
+        "dispose() destroys all GPU buffers and frees VRAM",
+        "Memory tracking: reports total bytes allocated on GPU",
+        "Unit tests with mock GPUDevice",
+        "Typecheck passes"
+      ],
+      "priority": 2,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-103",
+      "title": "WGSL matmul kernel",
+      "description": "As a developer, I need a matrix multiplication compute shader so that linear layers can execute on the GPU.",
+      "acceptanceCriteria": [
+        "WGSL shader performs C = A x B for 2D matrices stored in storage buffers",
+        "Supports fp32 and fp16 (via f16 extension where available, fp32 fallback)",
+        "Tiled workgroup implementation (e.g. 16x16 tiles) for reasonable performance",
+        "Handles non-square matrices (MxK x KxN -> MxN)",
+        "Bias addition fused into the kernel (C = A x B + bias) as optional parameter",
+        "Dispatch helper function computes correct workgroup counts from matrix dimensions",
+        "Correctness tests: compare output against CPU reference for known inputs",
+        "Typecheck passes"
+      ],
+      "priority": 3,
+      "passes": true,
+      "notes": "This is the most performance-critical kernel. Tiled matmul with shared memory (workgroup storage) is essential for reasonable throughput."
+    },
+    {
+      "id": "US-104",
+      "title": "WGSL softmax kernel",
+      "description": "As a developer, I need a softmax compute shader for attention score normalization.",
+      "acceptanceCriteria": [
+        "Implements numerically stable softmax: softmax(x) = exp(x - max(x)) / sum(exp(x - max(x)))",
+        "Operates row-wise on a 2D buffer (each row independently softmaxed)",
+        "Two-pass implementation: pass 1 finds row max, pass 2 computes exp and normalizes",
+        "Handles variable sequence lengths",
+        "Correctness tests against CPU reference",
+        "Typecheck passes"
+      ],
+      "priority": 4,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-105",
+      "title": "WGSL layer normalization kernel",
+      "description": "As a developer, I need a LayerNorm compute shader for transformer pre/post normalization.",
+      "acceptanceCriteria": [
+        "Implements LayerNorm(x) = gamma * (x - mean) / sqrt(variance + epsilon) + beta",
+        "Reads gamma (weight) and beta (bias) from storage buffers",
+        "Operates on the last dimension of input tensor",
+        "Configurable epsilon (default 1e-5)",
+        "Also supports RMSNorm variant: x * gamma / sqrt(mean(x^2) + epsilon) for Llama-family models",
+        "Correctness tests against CPU reference",
+        "Typecheck passes"
+      ],
+      "priority": 5,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-106",
+      "title": "WGSL RoPE kernel",
+      "description": "As a developer, I need a RoPE compute shader so that positional information is encoded into attention queries and keys.",
+      "acceptanceCriteria": [
+        "Implements rotary embedding: pairs of dimensions rotated by position-dependent angles",
+        "Supports configurable base frequency (default 10000) and head dimension",
+        "Operates in-place on Q and K buffers",
+        "Handles variable sequence positions (for KV-cache compatibility later)",
+        "Correctness tests against CPU reference",
+        "Typecheck passes"
+      ],
+      "priority": 6,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-107",
+      "title": "WGSL multi-head attention kernel",
+      "description": "As a developer, I need an attention kernel that computes scaled dot-product attention across multiple heads.",
+      "acceptanceCriteria": [
+        "Computes Attention(Q,K,V) = softmax(QK^T / sqrt(d_k)) V",
+        "Splits input into multiple heads, applies attention per head, concatenates output",
+        "Supports causal masking (upper-triangular mask for autoregressive generation)",
+        "Reuses the softmax kernel from US-104",
+        "Supports grouped-query attention (GQA) where num_kv_heads < num_attention_heads",
+        "Correctness tests against CPU reference",
+        "Typecheck passes"
+      ],
+      "priority": 7,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-108",
+      "title": "Transformer block assembly",
+      "description": "As a developer, I want to compose the individual kernels into a complete transformer block so that a single layer's forward pass can be executed.",
+      "acceptanceCriteria": [
+        "TransformerBlock class wires: LayerNorm -> Attention (Q/K/V projections + attention + output projection) -> Residual Add -> LayerNorm -> FFN (gate/up/down projections) -> Residual Add",
+        "Supports both pre-norm (Llama-style) and post-norm (BERT-style) architectures via config",
+        "Supports both SwiGLU (Llama) and GELU (BERT) activation functions in FFN",
+        "Accepts weight buffers by name, maps to correct kernel inputs using architecture-specific tensor name patterns",
+        "Returns output buffer that feeds into the next block",
+        "Integration test: run a single block with known weights and verify output",
+        "Typecheck passes"
+      ],
+      "priority": 8,
+      "passes": true,
+      "notes": "Reuse architecture detection patterns from existing layer-scheduler.ts for tensor name mapping."
+    },
+    {
+      "id": "US-109",
+      "title": "Token embedding and positional encoding",
+      "description": "As a developer, I need an embedding lookup kernel so that input token IDs can be converted to vectors for the first transformer block.",
+      "acceptanceCriteria": [
+        "Lookup kernel: given token IDs (uint32 buffer) and embedding weight matrix, produce output vectors",
+        "Supports learned positional embeddings (BERT-style): add position embedding to token embedding",
+        "For RoPE models (Llama-style): skip positional embedding (RoPE applied in attention)",
+        "Handles vocabulary sizes up to 128k tokens",
+        "Correctness tests",
+        "Typecheck passes"
+      ],
+      "priority": 9,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-110",
+      "title": "Early-exit prediction head",
+      "description": "As a developer, I want to attach a lightweight prediction head after any transformer block so that the model can produce output from partial layers.",
+      "acceptanceCriteria": [
+        "EarlyExitHead applies: LayerNorm -> Linear projection -> task-specific output",
+        "For text generation: projects to vocabulary size, applies temperature scaling, returns logits",
+        "For classification: projects to num_labels, returns class probabilities",
+        "For embeddings: applies pooling (mean/CLS) and optional normalization, returns vector",
+        "Can be attached after any transformer block index",
+        "Supports shared weights with final LM head (weight tying) or independent trained weights",
+        "Unit tests for each task type",
+        "Typecheck passes"
+      ],
+      "priority": 10,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-111",
+      "title": "Progressive execution pipeline",
+      "description": "As a developer, I want a pipeline that executes available transformer blocks in sequence and produces output via the early-exit head, so inference runs with whatever layers have downloaded.",
+      "acceptanceCriteria": [
+        "ProgressivePipeline accepts: token embeddings buffer, list of available TransformerBlocks, EarlyExitHead",
+        "Executes blocks 0..N in order (only blocks whose weights are fully uploaded)",
+        "Applies early-exit head to the output of the last available block",
+        "Returns { output, layersUsed, layersTotal, confidence }",
+        "When a new layer becomes available, the next inference call automatically includes it",
+        "Handles the case where zero transformer blocks are ready (returns embedding-only output or error)",
+        "Integration test: verify output changes as blocks are incrementally added",
+        "Typecheck passes"
+      ],
+      "priority": 11,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-112",
+      "title": "Model config parser",
+      "description": "As a developer, I need to parse config.json from HuggingFace model repos so the engine knows the model's architecture parameters.",
+      "acceptanceCriteria": [
+        "Fetch and parse config.json from model URL",
+        "Extract: num_hidden_layers, hidden_size, num_attention_heads, num_key_value_heads, intermediate_size, vocab_size, max_position_embeddings, rms_norm_eps / layer_norm_eps",
+        "Detect architecture family (LlamaForCausalLM, BertForSequenceClassification, etc.) from architectures field",
+        "Detect norm type (LayerNorm vs RMSNorm), activation function (SwiGLU vs GELU), attention type (MHA vs GQA)",
+        "Config fetched and cached via existing cache manager",
+        "Config downloads scheduled at tier 0 (before weights)",
+        "Tests with real config.json fixtures from known models",
+        "Typecheck passes"
+      ],
+      "priority": 12,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-113",
+      "title": "Tokenizer integration",
+      "description": "As a developer, I need tokenizer support so that text input can be converted to token IDs for the WebGPU pipeline and output tokens decoded back to text.",
+      "acceptanceCriteria": [
+        "Load tokenizer from HuggingFace Hub (tokenizer.json + tokenizer_config.json)",
+        "Support BPE (GPT/Llama-family) and WordPiece (BERT-family) tokenization",
+        "encode(text): number[] returns token IDs",
+        "decode(ids): string returns text",
+        "Tokenizer files fetched and cached via existing cache manager",
+        "Tokenizer downloads scheduled at tier 0 (before weights) in layer scheduler",
+        "Tests with known tokenizer outputs",
+        "Typecheck passes"
+      ],
+      "priority": 13,
+      "passes": true,
+      "notes": "Consider using @huggingface/transformers AutoTokenizer to avoid reimplementing BPE. It's a small dependency compared to the full pipeline."
+    },
+    {
+      "id": "US-114",
+      "title": "WebGPU backend adapter",
+      "description": "As a developer, I want a WebGPUAdapter class that implements the existing BackendAdapter interface so that the progressive WebGPU engine integrates with the cascade orchestrator and ProgressiveModel.",
+      "acceptanceCriteria": [
+        "Extends BackendAdapter from src/adapters/base.ts",
+        "load() initializes WebGPU device, creates buffer manager, sets up pipeline",
+        "Subscribes to layer:ready events from ProgressiveLoader; uploads tensors to GPU as they arrive",
+        "embed(input) tokenizes input, runs progressive pipeline, returns pooled embedding",
+        "generate(input, options) tokenizes, runs progressive pipeline with causal masking, decodes output tokens",
+        "classify(input) tokenizes, runs progressive pipeline, returns label/score pairs",
+        "Reports layersReady / layersTotal in results",
+        "dispose() cleans up all GPU resources",
+        "Integration tests with mocked GPU device",
+        "Typecheck passes"
+      ],
+      "priority": 14,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-115",
+      "title": "Integration with existing ProgressiveModel API",
+      "description": "As a developer using the library, I want to use the WebGPU progressive engine through the same ProgressiveModel API so I don't need to learn a new interface.",
+      "acceptanceCriteria": [
+        "New backend option: { backend: 'webgpu' } in ModelConfig",
+        "When backend is 'webgpu', ProgressiveModel creates a WebGPUAdapter instead of Transformers/WebLLM adapter",
+        "All existing ProgressiveModel methods work: embed(), classify(), generate()",
+        "All existing events fire as expected: download:progress, layer:ready, cascade:transition",
+        "New progressive:quality events forwarded from pipeline",
+        "Falls back to Transformers.js adapter if WebGPU is unavailable",
+        "Update TypeScript types to include 'webgpu' backend option",
+        "Integration tests",
+        "Typecheck passes"
+      ],
+      "priority": 15,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-116",
+      "title": "KV-cache for autoregressive generation",
+      "description": "As a developer, I need a key-value cache so that autoregressive text generation doesn't recompute attention for all previous tokens on each step.",
+      "acceptanceCriteria": [
+        "KVCache class manages per-layer key and value GPU buffers",
+        "Grows incrementally as new tokens are generated (append to existing K/V buffers)",
+        "Attention kernel reads from cache for past positions, computes only for new positions",
+        "Configurable max sequence length (pre-allocates buffer to avoid repeated allocation)",
+        "clear() resets cache for new generation",
+        "Memory reporting: total KV-cache bytes on GPU",
+        "Correctness test: autoregressive generation produces same output with and without cache",
+        "Typecheck passes"
+      ],
+      "priority": 16,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-117",
+      "title": "Sampling and token decoding",
+      "description": "As a developer, I need sampling strategies to convert logits into token selections during text generation.",
+      "acceptanceCriteria": [
+        "Temperature scaling: divide logits by temperature before softmax",
+        "Top-k sampling: zero out all logits below the k-th highest",
+        "Top-p (nucleus) sampling: keep smallest set of tokens whose cumulative probability >= p",
+        "Greedy decoding: argmax of logits (temperature=0 shortcut)",
+        "Repetition penalty: reduce logits for tokens already in the sequence",
+        "Returns selected token ID and its probability",
+        "All operations run on CPU (logits copied back from GPU)",
+        "Tests verifying each sampling strategy produces expected distributions",
+        "Typecheck passes"
+      ],
+      "priority": 17,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-118",
+      "title": "Early-exit model weight conversion tool",
+      "description": "As a developer or researcher, I want a CLI tool that takes a standard transformer checkpoint and exports it with early-exit heads so it can be used with the progressive engine.",
+      "acceptanceCriteria": [
+        "Node.js CLI script in scripts/ directory",
+        "Input: HuggingFace model ID or local safetensors path",
+        "For LayerSkip checkpoints: extract existing early-exit heads, repackage into safetensors",
+        "For standard checkpoints: attach the final LM head weights as a shared early-exit head (weight-tying approach)",
+        "Output: safetensors file(s) with early-exit head weights included, plus updated config.json with early_exit: true metadata",
+        "Optionally quantize to fp16 during conversion to reduce file size",
+        "Prints total file size and per-layer size breakdown",
+        "Test with at least one small model (e.g. TinyLlama or SmolLM-135M)",
+        "Typecheck passes"
+      ],
+      "priority": 18,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-119",
+      "title": "Progressive inference quality tracking",
+      "description": "As a developer, I want to measure and expose how output quality changes as more layers become available so the demo can visualize quality improvement.",
+      "acceptanceCriteria": [
+        "After each inference, emit a progressive:quality event with { layersUsed, layersTotal, confidence, output }",
+        "For text generation: confidence = probability of selected token (from sampling)",
+        "For classification: confidence = top class probability",
+        "For embeddings: confidence = cosine similarity between current and previous output (measures stability)",
+        "Maintain a history of quality snapshots within a session",
+        "getQualityHistory(): QualitySnapshot[] returns the full history",
+        "Unit tests",
+        "Typecheck passes"
+      ],
+      "priority": 19,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-120",
+      "title": "Live progressive inference demo",
+      "description": "As a user visiting the demo, I want to see model output updating in real-time as layers download so I can understand the value of progressive inference.",
+      "acceptanceCriteria": [
+        "New demo page or tab titled 'Progressive WebGPU Inference'",
+        "Text input and Generate button",
+        "As layers download, the model continuously re-runs inference and updates the output display",
+        "Output area shows current text/classification with a 'layers: N/M' indicator",
+        "Quality graph: plots confidence or output stability over time as layers load",
+        "Layer map (reuse from existing demo): shows download progress per layer",
+        "Side-by-side comparison: progressive output vs waiting for full download (timer counting up with no output)",
+        "Works on Chrome 113+ (WebGPU required)",
+        "Verify in browser",
+        "Typecheck passes"
+      ],
+      "priority": 20,
+      "passes": true,
+      "notes": "This is the hero demo. The visual of output improving in real-time as layers stream in is the entire pitch."
+    }
+  ]
+}

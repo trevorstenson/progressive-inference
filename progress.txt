@@ -1,0 +1,393 @@
+## Codebase Patterns
+- Model config parser in `src/loader/model-config.ts`; `fetchModelConfig()` uses `TensorCacheManager` with special key `__config__` to cache config.json
+- Safetensors writer in `src/tools/safetensors-writer.ts`; `buildSafetensors()` sorts tensors alphabetically; `parseSafetensorsWithData()` extracts header + data
+- Conversion/tool modules live in `src/tools/`, tests in `src/tools/__tests__/`; CLI entry points in `scripts/` (run via `tsx`)
+- `float32ToFloat16Buffer()` in safetensors-writer.ts for F32→F16 quantization; `float16BitsToFloat32()` for verification
+- GPT-2 uses non-standard field names (n_layer, n_head, n_embd, n_positions, activation_function, layer_norm_epsilon) — `normalizeConfig()` maps these to standard HuggingFace names
+- Architecture family detection: Mistral/Qwen/Gemma/Phi map to 'llama' family; RoBERTa/DistilBERT map to 'bert' family
+- SwiGLU detection: when `hidden_act` is 'silu' AND family is 'llama', activation is 'swiglu' (gate * silu(x) FFN pattern)
+- Build: `tsup` for bundling (ESM + CJS), `vitest` for testing, `tsc --noEmit` for typecheck
+- All source in `src/`, tests colocated in `src/__tests__/` or `src/*/__tests__/`
+- Package is ESM-first (`"type": "module"`), use `.js` extensions in imports
+- Types exported from `src/types.ts`, re-exported from `src/index.ts`
+- In package.json exports, `types` condition must come BEFORE `import`/`require` to avoid tsup warnings
+- Loader modules live in `src/loader/`, tests in `src/loader/__tests__/`
+- Safetensors absolute offset = 8 + headerSize + data_offsets[0]
+- Range header is inclusive: `bytes=START-END` where END = offsets.end - 1
+- Avoid `vi.useFakeTimers()` with async generators + Promise.race; mock `sleep` directly instead
+- For concurrency-limited tests, use manual resolvers pattern with `fetch` returning controllable promises
+- Mock browser Cache API via `globalThis.caches` with Map-backed stores; use `Response.clone()` for re-readable bodies
+- LayerScheduler assigns tiers: 0=embeddings, 1=first 25% blocks, 2=task heads, 3=remaining blocks
+- `createLayerPlan(manifest, architecture)` groups tensors by layer name pattern; 'auto' detects architecture from tensor name prefixes
+- `TypedEventEmitter<T>` in `src/events.ts` — generic, type-safe event emitter; use for all event maps
+- `BackendAdapter` abstract class in `src/adapters/base.ts` — extend for new backends; default methods throw 'not supported'
+- BackendAdapter interface in types.ts has: load, embed, classify, generate, dispose, ready
+- Mock sub-components with `vi.mock()` and `vi.mocked()` for orchestrator-level tests; use mock async generators for TensorFetcher
+- `CascadeOrchestratorEvents` and `ProgressiveModelEvents` must use `type` not `interface` to satisfy `Record<string, unknown>` constraint of `TypedEventEmitter`
+- `EventHandler<T>` is exported from `src/events.ts` — use it for typed event handler signatures
+- WebGPU types: `@webgpu/types` devDependency + `"types": ["@webgpu/types"]` in tsconfig.json
+- WebGPU modules live in `src/webgpu/`, tests in `src/webgpu/__tests__/`
+- Mock `navigator.gpu` in tests via `Object.defineProperty(globalThis, 'navigator', ...)` with configurable: true; restore in afterEach
+- Mock `GPUDevice` in tests: create mock with `createBuffer()` returning mock buffers and `queue.writeBuffer()` spy; set `GPUBufferUsage` on globalThis
+- WebGPU `writeBuffer` with `ArrayBufferView` requires 5-arg form: `writeBuffer(buffer, offset, src.buffer, src.byteOffset, src.byteLength)` to satisfy strict TS types
+- WebGPU buffer sizes must be aligned to 4 bytes: `Math.ceil(byteLength / 4) * 4`
+- WebGPU compute kernels live in `src/webgpu/kernels/`, one file per kernel (matmul, softmax, etc.)
+- For kernel tests, mock the full GPU pipeline chain: `createShaderModule` → `createComputePipeline` → `createBindGroup` → `createCommandEncoder` → `beginComputePass` → dispatch
+- Always provide a `cpuReference` function alongside GPU kernels for testing correctness
+- WGSL `enable f16;` must be at the top of the shader module; generate shader variants for fp16 vs fp32
+- Uniform buffer for kernel dimensions: use `Uint32Array` + `GPUBufferUsage.UNIFORM | COPY_DST`; destroy after dispatch
+- Parallel reduction in WGSL: use `var<workgroup>` shared array + halving loop (`for s = SIZE/2; s > 0; s /= 2`) with `workgroupBarrier()` — reusable for max, sum, etc.
+- For row-wise kernels (softmax, layernorm): one workgroup per row, threads stride over columns with `for (i = tid; i < cols; i += WORKGROUP_SIZE)`
+- For multi-dimensional kernels (RoPE): use 2D dispatch (x=seqLen, y=numHeads) with threads striding over dimension pairs
+- Mixed-type uniform buffers (u32 + f32): use `ArrayBuffer` with separate `Uint32Array`/`Float32Array` views at different byte offsets
+- When testing normalized outputs with epsilon=1e-5, use `toBeCloseTo(expected, 4)` not 5 — epsilon causes ~1e-5 drift
+- Multi-step kernels (attention): orchestrate via separate `queue.submit()` calls for each step; WebGPU queue guarantees ordering
+- Attention data layout: Q/K/V are `[seqLen, numHeads/numKVHeads, headDim]`; scores are `[numHeads, seqLen, seqLen]` — treat as `[numHeads*seqLen, seqLen]` for row-wise softmax reuse
+- For 3D dispatch (e.g., per-head kernels): use workgroup_size(16, 16, 1) with z=numHeads; gid.z gives head index since workgroup_size.z=1
+- GQA head mapping: `kvHeadIdx = headIdx / (numHeads / numKVHeads)` using integer division — works for MHA (1:1), GQA (N:1), and MQA (all:1)
+- Element-wise kernels (GELU, SiLU, add, mul) live in `src/webgpu/kernels/activations.ts`; use workgroup_size(256) with 1D dispatch
+- TransformerBlock in `src/webgpu/transformer-block.ts` orchestrates kernels; pre-norm (Llama) vs post-norm (BERT) via `archStyle` config
+- Linear projections use `transposeB: true` in matmul pipeline because HuggingFace stores weight as [outFeatures, inFeatures]
+- `getBlockWeightMapping(architecture, layerIndex)` maps logical weight names to architecture-specific tensor names (Llama/BERT)
+- For RMSNorm dispatch, pass a dummy buffer for beta (not read by shader but required by bind group layout)
+- Temp GPU buffers during forward pass: collect in array, destroy all after final dispatch; output buffer returned to caller
+- When testing with LayerNorm as final step, don't use constant inputs (all same value) — LayerNorm normalizes away magnitude differences
+- Embedding kernel: 1D dispatch over `seqLen*hiddenSize` elements; two variants (token-only for RoPE, token+position for BERT); auto-creates sequential positions when not explicitly provided
+- EarlyExitHead in `src/webgpu/early-exit-head.ts`: LayerNorm → task-specific pipeline (generation: Linear→scale, classification: pool→Linear→softmax, embedding: pool→optional L2 normalize)
+- Pooling kernels (mean, CLS) use 1D dispatch over hiddenSize; mean pool threads loop over seqLen, CLS just copies first row
+- L2 normalize uses parallel reduction (single workgroup) — same halving reduction pattern as softmax/layernorm
+- To promote a temp buffer out of the cleanup list, splice it from the temps array before the cleanup loop
+- ProgressivePipeline in `src/webgpu/progressive-pipeline.ts`: chains contiguous TransformerBlocks then EarlyExitHead; pipeline doesn't own blocks/head (caller manages lifecycle); intermediate buffers destroyed after forward
+- Tokenizer in `src/loader/tokenizer.ts`; `Tokenizer.fromPretrained()` uses `TensorCacheManager` with keys `__tokenizer__` and `__tokenizer_config__`; supports BPE (GPT/Llama) and WordPiece (BERT)
+- WebGPU readback pattern: output buffers need `COPY_SRC`, staging buffer needs `MAP_READ | COPY_DST`; `getMappedRange().slice(0)` copies before `unmap()`
+- Embedding tensor names: Llama=`model.embed_tokens.weight`, BERT=`embeddings.word_embeddings.weight`+`embeddings.position_embeddings.weight`
+- Final norm tensors: Llama=`model.norm.weight`, BERT=`embeddings.LayerNorm.weight/bias`; LM head=`lm_head.weight` (or tied to embedding weight)
+- `WebGPUAdapter` in `src/adapters/webgpu-adapter.ts`: orchestrates device init, config/tokenizer fetch, progressive pipeline, GPU readback
+- For adapter-level tests, mock all sub-component modules (`vi.mock()`) and use `setupDefaultMocks()` helper; set `GPUMapMode` on globalThis alongside `GPUBufferUsage`
+- BPE byte-level encoding uses GPT-2 byte-to-unicode mapping: printable ASCII maps to itself, other bytes (space=32, newline=10, etc.) map to code points 256+; space → 'Ġ' (U+0120)
+- Tokenizer files should be fetched at tier 0 (same as config and embeddings) — use `TOKENIZER_DOWNLOAD_TIER` constant
+- URL resolution pattern: `resolveTokenizerUrl()` / `resolveTokenizerConfigUrl()` follow same pattern as `resolveConfigUrl()`
+- QualityTracker in `src/webgpu/quality-tracker.ts`: records `QualitySnapshot` per inference; task-specific confidence (generation: token prob, classification: max score, embedding: cosine similarity vs previous)
+- KVCache in `src/webgpu/kv-cache.ts`: pre-allocates per-layer K/V buffers at max seq length; `append()` + `advance()` are separate — append per-layer during forward, advance once after all layers
+- Cached attention variants (`generateCachedAttention*Shader`) support separate `queryLen` and `kvLen`; causal mask uses `queryOffset = kvLen - queryLen` for correct positional masking
+- `TransformerBlock.forwardWithCache()` lazily creates cached attention pipelines on first use; stores RoPE'd K (not raw projected K) in the cache
+- `CPUKVCache.getK(layer, length?)` accepts optional length override to read pending (appended but not yet advanced) data
+- Demo uses tab navigation: `data-tab` attribute on `.tab-btn`, content in `.tab-content` divs with `#tab-{name}` IDs; WebGPU tab code in `demo/src/webgpu-demo.ts`
+- Demo tsconfig requires `"types": ["@webgpu/types"]` to resolve WebGPU types from `progressive-inference` alias
+
+## Progress
+
+## 2026-03-22 - US-101
+- Implemented WebGPU device initialization and capability detection
+- Files changed:
+  - `src/webgpu/device.ts` (new) — `isWebGPUAvailable()`, `initWebGPUDevice()`, `WebGPUNotAvailableError`, `WebGPUCapabilities` interface
+  - `src/webgpu/__tests__/device.test.ts` (new) — 12 tests covering availability detection, adapter request, device limits, f16 support, error messages
+  - `src/index.ts` — added exports for webgpu/device module
+  - `tsconfig.json` — added `@webgpu/types` to types array
+  - `package.json` / `package-lock.json` — added `@webgpu/types` devDependency
+- **Learnings for future iterations:**
+  - TypeScript doesn't include WebGPU types in DOM lib; must install `@webgpu/types` and add to tsconfig `types` array
+  - `adapter.info` is a synchronous property (not a method) on modern WebGPU spec — no need to call `requestAdapterInfo()`
+  - `adapter.features` is a `Set<string>` — check for `'shader-f16'` to detect fp16 support
+  - When mocking `navigator.gpu` in tests, use `Object.defineProperty` with `configurable: true` so it can be restored
+---
+
+## 2026-03-22 - US-102
+- Implemented GPU buffer manager for incremental weight loading
+- Files changed:
+  - `src/webgpu/buffer-manager.ts` (new) — `GPUBufferManager` class with `uploadTensor()`, `isLayerReady()`, `getBuffer()`, `getTensorInfo()`, `hasTensor()`, `dispose()`, `totalBytesAllocated`; `TensorBufferInfo` interface
+  - `src/webgpu/__tests__/buffer-manager.test.ts` (new) — 25 tests covering upload, retrieval, layer readiness, memory tracking, dispose, re-upload
+  - `src/index.ts` — added exports for `GPUBufferManager` and `TensorBufferInfo`
+- **Learnings for future iterations:**
+  - WebGPU `queue.writeBuffer()` with `ArrayBufferView` data needs the 5-arg overload (`buffer, offset, src.buffer, src.byteOffset, src.byteLength`) to satisfy strict TypeScript types — passing `new Uint8Array(view.buffer)` fails because `ArrayBufferLike` includes `SharedArrayBuffer`
+  - WebGPU buffer sizes must be 4-byte aligned — use `Math.ceil(byteLength / 4) * 4`
+  - Mock `GPUBufferUsage` constants by setting them on `globalThis` since they're not available in Node.js
+  - The `GPUBufferManager` accepts a `LayerPlan` (from layer-scheduler) to check layer readiness — this is the bridge between the progressive loader and the WebGPU execution pipeline
+---
+
+## 2026-03-22 - US-103
+- Implemented WGSL tiled matrix multiplication kernel with fp32/fp16 support and optional bias fusion
+- Files changed:
+  - `src/webgpu/kernels/matmul.ts` (new) — `generateMatmulShader()`, `createMatmulPipeline()`, `computeMatmulWorkgroups()`, `dispatchMatmul()`, `cpuMatmul()`, `MATMUL_TILE_SIZE`
+  - `src/webgpu/__tests__/matmul.test.ts` (new) — 35 tests covering shader generation (fp32/fp16/bias variants), workgroup computation, pipeline creation, dispatch mechanics, CPU reference correctness
+  - `src/index.ts` — added exports for matmul kernel functions and types
+- **Learnings for future iterations:**
+  - WGSL tiled matmul uses `var<workgroup>` shared memory arrays; tiles must be loaded with boundary checks (pad with zeros for out-of-bounds)
+  - `workgroupBarrier()` is required both after tile loading and after tile computation to prevent data races
+  - For kernel dispatch: create temporary uniform buffer for dimensions, destroy after `queue.submit()`
+  - Mock `GPUBufferUsage.UNIFORM` (0x0040) in addition to STORAGE/COPY_DST for kernel tests
+  - Pipeline creation uses `layout: 'auto'` and `getBindGroupLayout(0)` for bind group creation — no manual layout needed
+  - Workgroup dispatch: x = ceil(N/tileSize) for columns, y = ceil(M/tileSize) for rows
+---
+
+## 2026-03-22 - US-104
+- Implemented WGSL numerically stable row-wise softmax kernel with fp32/fp16 support
+- Files changed:
+  - `src/webgpu/kernels/softmax.ts` (new) — `generateSoftmaxShader()`, `createSoftmaxPipeline()`, `computeSoftmaxWorkgroups()`, `dispatchSoftmax()`, `cpuSoftmax()`, `SOFTMAX_WORKGROUP_SIZE`
+  - `src/webgpu/__tests__/softmax.test.ts` (new) — 36 tests covering shader generation (fp32/fp16), workgroup computation, pipeline creation, dispatch mechanics, CPU reference correctness (numerical stability, multi-row, edge cases)
+  - `src/index.ts` — added exports for softmax kernel functions and types
+- **Learnings for future iterations:**
+  - Softmax uses single-dispatch two-pass approach: pass 1 finds row max via parallel reduction in shared memory, pass 2 computes exp(x-max) and normalizes via second reduction — more efficient than multi-dispatch
+  - One workgroup per row; threads stride over columns with `for (i = tid; i < cols; i += WORKGROUP_SIZE)` to handle rows wider than workgroup size
+  - Parallel reduction pattern: halving loop `for (s = SIZE/2; s > 0; s /= 2)` with `workgroupBarrier()` after each step
+  - Initialize max-finding with type-appropriate minimum: `f32(-3.402823e+38)` for fp32, `f16(-65504.0)` for fp16
+  - Dims buffer for softmax is 8 bytes (2 × u32: rows, cols), already 4-byte aligned
+---
+
+## 2026-03-22 - US-105
+- Implemented WGSL LayerNorm and RMSNorm kernels with fp32/fp16 support
+- Files changed:
+  - `src/webgpu/kernels/layernorm.ts` (new) — `generateLayerNormShader()`, `createLayerNormPipeline()`, `computeLayerNormWorkgroups()`, `dispatchLayerNorm()`, `cpuLayerNorm()`, `cpuRmsNorm()`, `LAYERNORM_WORKGROUP_SIZE`, `NormType`
+  - `src/webgpu/__tests__/layernorm.test.ts` (new) — 50 tests covering shader generation (LayerNorm fp32/fp16, RMSNorm fp32/fp16), workgroup computation, pipeline creation, dispatch mechanics, CPU reference correctness for both variants
+  - `src/index.ts` — added exports for layernorm kernel functions and types
+- **Learnings for future iterations:**
+  - LayerNorm uses three-pass approach: (1) mean via reduction, (2) variance via reduction, (3) normalize + scale/bias — more passes than softmax due to needing both mean and variance
+  - RMSNorm is simpler: two-pass (1) mean(x^2) via reduction, (2) normalize + scale — no beta bias, no mean subtraction
+  - Params buffer for layernorm is 12 bytes (2 × u32 + 1 × f32 for epsilon); use `ArrayBuffer` with both `Uint32Array` and `Float32Array` views at different offsets to pack mixed types
+  - With small input sizes (e.g., 2 elements), epsilon=1e-5 causes noticeable precision drift (~1e-5 difference from ideal) — use tolerance of 4 decimal places in tests, not 5
+  - Both LayerNorm and RMSNorm follow the same row-wise pattern as softmax: one workgroup per row, strided column loops, parallel reduction via shared memory
+---
+
+## 2026-03-22 - US-106
+- Implemented WGSL Rotary Position Embedding (RoPE) kernel with fp32/fp16 support
+- Files changed:
+  - `src/webgpu/kernels/rope.ts` (new) — `generateRopeShader()`, `createRopePipeline()`, `computeRopeWorkgroups()`, `dispatchRope()`, `cpuRope()`, `ROPE_WORKGROUP_SIZE`
+  - `src/webgpu/__tests__/rope.test.ts` (new) — 40 tests covering shader generation (fp32/fp16), workgroup computation, pipeline creation, dispatch mechanics, CPU reference correctness (rotation angles, magnitude preservation, multiple heads/positions, KV-cache variable positions, rotation composition, base frequency)
+  - `src/index.ts` — added exports for rope kernel functions and types
+- **Learnings for future iterations:**
+  - RoPE uses 2D workgroup dispatch (x=seqLen, y=numHeads) unlike row-wise kernels — each workgroup handles one (position, head) pair, threads stride over dimension pairs
+  - RoPE operates in-place (read_write storage buffer) unlike other kernels that write to a separate output buffer
+  - Rotation pairs are consecutive: (dim 2i, dim 2i+1). Frequency decreases exponentially: theta_i = pos / base^(2i/headDim)
+  - Position 0 always leaves data unchanged (theta=0 for all pairs → cos=1, sin=0) — useful sanity check
+  - Rotation composition property: applying RoPE at position p twice equals applying at position 2p — useful for verifying correctness
+  - Params buffer for RoPE is 16 bytes (3 × u32 + 1 × f32), naturally 4-byte aligned
+  - Variable positions buffer (array<u32>) enables KV-cache compatibility — positions need not be sequential
+---
+
+## 2026-03-22 - US-107
+- Implemented WGSL multi-head attention kernel with causal masking, GQA support, and softmax reuse from US-104
+- Files changed:
+  - `src/webgpu/kernels/attention.ts` (new) — `generateAttentionScoreShader()`, `generateAttentionOutputShader()`, `createAttentionScorePipeline()`, `createAttentionOutputPipeline()`, `computeAttentionScoreWorkgroups()`, `computeAttentionOutputWorkgroups()`, `dispatchAttentionScore()`, `dispatchAttentionOutput()`, `dispatchAttention()`, `cpuAttention()`, `ATTENTION_TILE_SIZE`
+  - `src/webgpu/__tests__/attention.test.ts` (new) — 61 tests covering shader generation (score fp32/fp16/causal/non-causal, output fp32/fp16), workgroup computation, pipeline creation, dispatch mechanics, full orchestrator dispatch, CPU reference correctness (single token, uniform attention, causal masking, GQA, MQA, scale verification, multi-head independence)
+  - `src/index.ts` — added exports for attention kernel functions and types
+- **Learnings for future iterations:**
+  - Attention is a 3-step dispatch: score kernel (QK^T/sqrt(dk) + mask) → softmax (reuse US-104) → output kernel (attnWeights × V). WebGPU queue ordering guarantees correctness between separate `queue.submit()` calls
+  - Data layout convention: Q/K/V are `[seqLen, numHeads/numKVHeads, headDim]` (interleaved per position); scores are `[numHeads, seqLen, seqLen]` which maps directly to `[numHeads*seqLen, seqLen]` for row-wise softmax reuse
+  - 3D dispatch with `workgroup_size(16, 16, 1)` uses z dimension for heads (gid.z = workgroup_id.z when z-size=1) — supports up to 65535 heads per WebGPU limit
+  - GQA head mapping via `kvHeadIdx = headIdx / (numHeads / numKVHeads)` using WGSL integer division handles MHA (1:1), GQA (N:1), and MQA (all:1) uniformly
+  - Temporary GPU buffers (scores, attnWeights) only need `GPUBufferUsage.STORAGE` — no COPY_DST needed since only compute shaders write to them
+  - Score shader params buffer is 20 bytes (4×u32 + 1×f32), output params is 16 bytes (4×u32) — both naturally 4-byte aligned
+  - `cpuAttention` imports and reuses `cpuSoftmax` from softmax.ts, mirroring how the GPU dispatch reuses `dispatchSoftmax`
+---
+
+## 2026-03-22 - US-108
+- Implemented transformer block assembly composing all individual kernels into a complete forward pass
+- Files changed:
+  - `src/webgpu/kernels/matmul.ts` (modified) — added `transposeB` option to `MatmulPipelineOptions` for nn.Linear weight layout; updated shader B-index and `cpuMatmul` reference
+  - `src/webgpu/kernels/activations.ts` (new) — `generateGeluShader()`, `generateSiluShader()`, `generateAddShader()`, `generateMulShader()`, `createGeluPipeline()`, `createSiluPipeline()`, `createAddPipeline()`, `createMulPipeline()`, `dispatchGelu()`, `dispatchSilu()`, `dispatchAdd()`, `dispatchMul()`, `cpuGelu()`, `cpuSilu()`, `cpuAdd()`, `cpuMul()`, `ELEMENTWISE_WORKGROUP_SIZE`
+  - `src/webgpu/transformer-block.ts` (new) — `TransformerBlock` class (forward pass for pre-norm and post-norm), `TransformerBlockConfig`, `TransformerBlockWeights`, `getBlockWeightMapping()`, `resolveBlockWeights()`, `cpuTransformerBlockForward()`
+  - `src/webgpu/__tests__/transformer-block.test.ts` (new) — 42 tests covering activation shader generation, CPU reference correctness (GELU, SiLU, add, mul), weight mapping (Llama/BERT), pipeline creation, GPU dispatch orchestration (pre-norm/post-norm), buffer lifecycle, CPU reference integration (pre-norm/post-norm)
+  - `src/index.ts` — added exports for activations and transformer-block modules
+- **Learnings for future iterations:**
+  - Linear layers in transformers need `transposeB` because HuggingFace stores weights as `[outFeatures, inFeatures]` (row-major), but matmul wants `B` as `[K, N]`. The shader change is just `B[col*K+bRow]` instead of `B[bRow*N+col]`
+  - TransformerBlock manages ~13 temp buffers (pre-norm) or ~11 (post-norm) during forward; all destroyed after final dispatch since WebGPU defers destruction of in-use buffers
+  - RMSNorm's `dispatchLayerNorm` requires a beta buffer at binding 3 even though the shader doesn't read it; create a dummy buffer in the constructor
+  - When testing post-norm (BERT) blocks, don't use constant inputs — LayerNorm as the final step normalizes away all magnitude differences, making different constant inputs produce identical outputs
+  - CPU reference `cpuTransformerBlockForward` chains individual CPU kernels and validates the wiring; with zero projection weights, residual connections pass input through unchanged
+  - Pre-norm wiring: RMSNorm → QKV + RoPE → Attention → O-proj → Residual → RMSNorm → SwiGLU(gate,up) → Down → Residual
+  - Post-norm wiring: QKV(+bias) → Attention → O-proj(+bias) → Residual → LayerNorm → FFN(+bias) → GELU → Down(+bias) → Residual → LayerNorm
+---
+
+## 2026-03-22 - US-109
+- Implemented token embedding lookup WGSL kernel with optional learned positional embeddings
+- Files changed:
+  - `src/webgpu/kernels/embedding.ts` (new) — `generateEmbeddingShader()`, `createEmbeddingPipeline()`, `computeEmbeddingWorkgroups()`, `dispatchEmbedding()`, `cpuEmbedding()`, `EMBEDDING_WORKGROUP_SIZE`
+  - `src/webgpu/__tests__/embedding.test.ts` (new) — 34 tests covering shader generation (fp32/fp16, with/without positional embedding), workgroup computation, pipeline creation, dispatch mechanics (token-only, with positions, auto-sequential positions), CPU reference correctness (single/multi token, large vocab, BERT-style positional, non-sequential positions)
+  - `src/index.ts` — added exports for embedding kernel functions and types
+- **Learnings for future iterations:**
+  - Embedding is a simple 1D dispatch over `seqLen * hiddenSize` elements; each thread computes `pos = idx / hiddenSize, dim = idx % hiddenSize` to map flat index to position/dimension
+  - Two shader variants: token-only (4 bindings, for RoPE/Llama models) and token+positional (6 bindings, for BERT models with learned position embeddings)
+  - When positional embedding is used but no explicit positions buffer provided, dispatch auto-creates sequential positions [0..seqLen-1] — mirrors RoPE's variable positions pattern
+  - Dims buffer is 8 bytes (2 × u32: seqLen, hiddenSize), already 4-byte aligned
+  - Large vocab (128k tokens) works fine with the flat array indexing pattern `tokenId * hiddenSize + dim`
+---
+
+## 2026-03-22 - US-110
+- Implemented early-exit prediction head with three task types: generation, classification, embedding
+- Files changed:
+  - `src/webgpu/early-exit-head.ts` (new) — `EarlyExitHead` class, `generateMeanPoolShader()`, `generateClsPoolShader()`, `generateL2NormalizeShader()`, `generateScaleShader()`, pipeline creation/dispatch functions, CPU reference functions (`cpuMeanPool`, `cpuClsPool`, `cpuL2Normalize`, `cpuScale`, `cpuEarlyExitForward`)
+  - `src/webgpu/__tests__/early-exit-head.test.ts` (new) — 66 tests covering shader generation (mean pool, cls pool, L2 normalize, scale; fp32/fp16), pipeline creation, dispatch mechanics, CPU reference correctness (each task type with various configs), EarlyExitHead class (constructor, forward for each task, dispose, weight tying, fp16)
+  - `src/index.ts` — added exports for early-exit-head module
+- **Learnings for future iterations:**
+  - EarlyExitHead task-specific flows differ: generation uses linear projection then optional temperature scale; classification pools first then projects then softmaxes; embedding pools then optionally L2 normalizes
+  - Mean pool kernel uses 1D dispatch over hiddenSize (one thread per hidden dim), each thread loops over seqLen positions. CLS pool is trivially copying first row.
+  - L2 normalize reuses the same parallel reduction pattern (halving loop with workgroupBarrier) as softmax/layernorm; single workgroup dispatch since it operates on a 1D vector
+  - To return a temp buffer as the output (e.g., pooled buffer when no normalization), splice it from the temps array before cleanup. This avoids creating an extra buffer just for the output.
+  - Scale params buffer mixes u32 and f32 (8 bytes total: size + invTemperature) — same mixed-type uniform pattern as layernorm and rope
+  - `projectionWeight` is optional in the weights interface — not needed for embedding tasks; required for generation/classification
+---
+
+## 2026-03-22 - US-111
+- Implemented progressive execution pipeline that runs available transformer blocks and produces output via early-exit head
+- Files changed:
+  - `src/webgpu/progressive-pipeline.ts` (new) — `ProgressivePipeline` class with `setBlock()`, `removeBlock()`, `hasBlock()`, `layersReady`, `forward()`, `dispose()`; `ProgressivePipelineResult` interface; `cpuProgressivePipelineForward()` CPU reference
+  - `src/webgpu/__tests__/progressive-pipeline.test.ts` (new) — 24 tests covering constructor, block management, forward with 0/1/N blocks, intermediate buffer cleanup, incremental layer addition, zero-layersTotal model, dispose, CPU reference correctness (0/1/2 blocks, output differs as blocks added)
+  - `src/index.ts` — added exports for `ProgressivePipeline`, `cpuProgressivePipelineForward`, `ProgressivePipelineResult`
+- **Learnings for future iterations:**
+  - ProgressivePipeline executes contiguous blocks from index 0 — if block N is missing, only blocks 0..(N-1) run even if later blocks are registered
+  - Both block availability AND weight availability must be checked: `forward()` stops at first null block OR null blockWeights entry
+  - Intermediate buffers between blocks must be destroyed but the original embeddings input must never be destroyed — track with `current !== embeddings` check
+  - The last block's output is also destroyed since the EarlyExitHead creates its own output buffer
+  - Confidence metric is simple `layersUsed / layersTotal` ratio — more sophisticated quality tracking deferred to US-119
+  - Pipeline doesn't own blocks or early-exit head — caller is responsible for their lifecycle
+  - Zero blocks case works naturally: early-exit head runs directly on embeddings, producing a valid (but low quality) output
+---
+
+## 2026-03-22 - US-112
+- Implemented model config parser for HuggingFace model repositories
+- Files changed:
+  - `src/loader/model-config.ts` (new) — `resolveConfigUrl()`, `normalizeConfig()`, `fetchModelConfig()`, `parseModelConfig()`, `detectArchitectureInfo()`, `detectFamily()`, `detectNormType()`, `detectActivation()`, `detectAttentionType()`; types: `HuggingFaceConfig`, `ModelArchitectureInfo`, `ParsedModelConfig`
+  - `src/loader/__tests__/model-config.test.ts` (new) — 54 tests covering URL resolution, config normalization, architecture detection (family/norm/activation/attention), full parsing for Llama-2-7B/Llama-3-8B/BERT/GPT-2/Mistral-7B/ViT, fetch with caching, error handling
+  - `src/index.ts` — added exports for model-config module
+- **Learnings for future iterations:**
+  - GPT-2 uses non-standard config field names (`n_layer`, `n_head`, `n_embd`, `n_positions`, `activation_function`, `layer_norm_epsilon`) — normalize before parsing
+  - `hidden_act: 'silu'` in Llama-family models means SwiGLU (gate * silu(x)), not plain SiLU — context-dependent detection
+  - Many models map to fewer architecture families: Mistral/Qwen/Gemma/Phi all use Llama-style architecture (pre-norm, RMSNorm, SwiGLU, GQA)
+  - Cache integration works by storing config JSON as ArrayBuffer with special key `__config__` — no changes needed to TensorCacheManager
+  - MQA (multi-query attention) detected when `num_key_value_heads === 1`; GQA when `1 < num_key_value_heads < num_attention_heads`
+---
+
+## 2026-03-22 - US-113
+- Implemented tokenizer integration with BPE (GPT/Llama-family) and WordPiece (BERT-family) support
+- Files changed:
+  - `src/loader/tokenizer.ts` (new) — `Tokenizer` class with `fromPretrained()`, `encode()`, `decode()`, `bosToken`, `eosToken`, `vocabSize`; URL resolvers `resolveTokenizerUrl()`, `resolveTokenizerConfigUrl()`; BPE helpers `bytesToUnicode()`, `unicodeToBytes()`, `applyBpeMerges()`; WordPiece helper `wordPieceTokenize()`; `bertPreTokenize()`; `TOKENIZER_DOWNLOAD_TIER` constant; types `TokenizerJSON`, `TokenizerConfigJSON`
+  - `src/loader/__tests__/tokenizer.test.ts` (new) — 72 tests covering URL resolution, byte-level encoding (256-byte mapping, uniqueness), BPE algorithm (merges, cascading, priority), WordPiece algorithm (whole words, subwords, unknown), BERT pre-tokenization, BPE tokenizer (encode/decode/roundtrip/prefix-space/special tokens), WordPiece tokenizer (encode/decode/roundtrip/lowercase/punctuation), config parsing (string/object/null tokens), fromPretrained (network fetch/cache hit/cache miss/error handling), tier constant
+  - `src/index.ts` — added exports for tokenizer module
+- **Learnings for future iterations:**
+  - GPT-2 byte-to-unicode mapping: 188 printable bytes (33-126, 161-172, 174-255) map to themselves; remaining 68 bytes map to code points 256+ (e.g., space=32→Ġ=U+0120, null=0→Ā=U+0100, newline=10→Ċ=U+010A)
+  - BPE merge algorithm: find lowest-rank adjacent pair, merge all occurrences, repeat until no more merges apply — priority matters (lower rank = merge first)
+  - WordPiece uses greedy longest-match from left: first subword uses bare word, subsequent subwords use `##` prefix; returns `[UNK]` if any remaining substring can't be matched
+  - `tokenizer_config.json` is optional — `fromPretrained` catches fetch errors and continues with empty config
+  - Token fields in tokenizer_config.json can be either string `"<s>"` or object `{ "content": "<s>" }` — need `extractTokenString()` helper
+  - Cache integration follows same pattern as model-config: store JSON as ArrayBuffer with special key, decode on cache hit
+  - BERT normalizer `lowercase: true` must be checked to decide whether to lowercase input before WordPiece tokenization
+---
+
+## 2026-03-22 - US-114
+- Implemented WebGPU backend adapter integrating all WebGPU components with the BackendAdapter interface
+- Files changed:
+  - `src/adapters/webgpu-adapter.ts` (new) — `WebGPUAdapter` class extending `BackendAdapter`; `WebGPUAdapterOptions` interface; tensor name mapping helpers (`getEmbeddingTensorName`, `getFinalNormTensorNames`, `getLMHeadTensorName`, `getClassifierTensorNames`); GPU readback via `mapAsync`/`getMappedRange`; autoregressive generation with greedy decoding
+  - `src/adapters/__tests__/webgpu-adapter.test.ts` (new) — 36 tests covering constructor, load (device init, config/tokenizer fetch, pipeline setup, loader subscription), onLayerReady (tensor upload, block creation, layersReady tracking), embed (tokenize→pipeline→readback, positions buffer, error cases), classify (label/score pairs, sorting, default labels), generate (autoregressive loop, maxTokens, EOS detection, onToken callback), dispose (full cleanup), BERT architecture, GPU readback, weight tying
+  - `src/webgpu/early-exit-head.ts` (modified) — added `COPY_SRC` usage flag to output buffers and temp buffers so pipeline output can be read back to CPU
+  - `src/index.ts` — added exports for `WebGPUAdapter` and `WebGPUAdapterOptions`
+- **Learnings for future iterations:**
+  - WebGPU readback requires `COPY_SRC` on the source buffer and `MAP_READ | COPY_DST` on the staging buffer; `getMappedRange().slice(0)` copies data before `unmap()`
+  - EarlyExitHead output buffers need `COPY_SRC` flag since any real consumer needs to read results back to CPU
+  - Embedding tensor names: Llama uses `model.embed_tokens.weight`, BERT uses `embeddings.word_embeddings.weight` / `embeddings.position_embeddings.weight`
+  - Final norm: Llama has `model.norm.weight`, BERT reuses `embeddings.LayerNorm.weight/bias` for early-exit norm
+  - LM head weight tying: if `lm_head.weight` not found, fall back to `model.embed_tokens.weight`
+  - For adapter tests with many mocked sub-components, use `vi.mock()` at the module level and set up mock return values in a `setupDefaultMocks()` helper — keeps individual test cases focused
+  - `GPUMapMode.READ` needs to be set on globalThis alongside `GPUBufferUsage` for test environments
+---
+
+## 2026-03-22 - US-115
+- Integrated WebGPU progressive engine with existing ProgressiveModel API
+- Files changed:
+  - `src/types.ts` — added `'webgpu'` to `ModelConfig.backend` union type; added `QualitySnapshot` interface; added `'progressive:quality'` event to `ProgressiveModelEvents`
+  - `src/progressive-model.ts` — imported `WebGPUAdapter`, `isWebGPUAvailable`; added `_isWebGPUBackend` flag; moved loader creation before adapter creation so WebGPU adapter receives loader reference; added `'webgpu'` case to `createAdapter()` with fallback to TransformersAdapter when WebGPU unavailable; added `emitQualityIfWebGPU()` helper that emits `progressive:quality` event after each inference; wired quality emission into `embed()`, `classify()`, `generate()`
+  - `src/index.ts` — added `QualitySnapshot` to type exports
+  - `src/__tests__/progressive-model.test.ts` — added mocks for `WebGPUAdapter` and `isWebGPUAvailable`; added 13 new tests covering: WebGPU adapter creation, fallback to Transformers.js, embed/classify/generate with WebGPU backend, progressive:quality events for all inference methods, non-emission for non-WebGPU backends, dynamic layer count updates, all existing events forwarding, zero-layers edge case, dispose cleanup
+- **Learnings for future iterations:**
+  - `instanceof` checks don't work well with `vi.mock()` — use a flag (`_isWebGPUBackend`) instead for testability
+  - Loader must be created before the full adapter when using WebGPU backend, since `WebGPUAdapter` constructor accepts the loader reference
+  - The fallback path for WebGPU unavailability still receives `TransformersAdapterOptions` (onProgress) when creating the full adapter — tests must account for this
+  - `QualitySnapshot` confidence is computed as `layersUsed / layersTotal` at the ProgressiveModel level, matching the existing `ProgressivePipelineResult.confidence` pattern
+---
+
+## 2026-03-22 - US-116
+- Implemented KV-cache for autoregressive generation
+- Files changed:
+  - `src/webgpu/kv-cache.ts` (new) — `KVCache` (GPU) and `CPUKVCache` (CPU reference) classes with pre-allocated per-layer K/V buffers, append/advance pattern, clear, dispose, memory reporting
+  - `src/webgpu/kernels/attention.ts` — Added cached attention shader variants (`generateCachedAttentionScoreShader`, `generateCachedAttentionOutputShader`) with separate `queryLen`/`kvLen` params, plus dispatch functions and CPU reference (`cpuCachedAttention`)
+  - `src/webgpu/transformer-block.ts` — Added `forwardWithCache()` method for both pre-norm (Llama) and post-norm (BERT) styles, plus CPU reference `cpuTransformerBlockForwardWithCache`
+  - `src/webgpu/__tests__/kv-cache.test.ts` (new) — 38 tests covering KVCache GPU ops, CPUKVCache, cached attention correctness, autoregressive generation equivalence (token-by-token and prefill+decode)
+  - `src/index.ts` — Added exports for KVCache, CPUKVCache, cached attention functions and types
+- **Learnings for future iterations:**
+  - Cached attention needs `queryOffset = kvLen - queryLen` for causal masking so that query position i maps to absolute position (queryOffset + i)
+  - The append/advance pattern separates per-layer appends from position counter updates — append per-layer during forward pass, advance once after all layers complete a generation step
+  - GQA test gotcha: heads sharing a KV group but with different Q values produce different outputs — to verify GQA grouping, use identical Q for heads in the same group
+  - For CPU reference KV-cache, `getK(layer, length?)` needs an optional length override to read pending data before advance is called
+---
+
+## 2026-03-22 - US-117
+- Implemented CPU-side sampling and token decoding strategies for autoregressive text generation
+- Files changed:
+  - `src/webgpu/sampling.ts` (new) — `SamplingConfig` and `SamplingResult` interfaces; `applyTemperature()`, `applyRepetitionPenalty()`, `softmax()`, `greedyDecode()`, `applyTopK()`, `applyTopP()`, `multinomialSample()`, `sampleToken()` (full pipeline combining all strategies)
+  - `src/webgpu/__tests__/sampling.test.ts` (new) — 44 tests covering softmax (distribution, stability, uniform), temperature (scaling, sharpening, edge cases), greedy decoding (argmax, ties, negatives), top-k (filtering, k=1, k>=vocab, softmax concentration), top-p (nucleus filtering, edge cases, distribution), repetition penalty (positive/negative logits, duplicates, out-of-range), multinomial sampling (deterministic with known random, edge cases), sampleToken pipeline (greedy, top-k, top-p, repetition penalty, combined strategies), distribution properties (temperature uniformity, top-k=1≡greedy, small top-p≡greedy for peaked dist)
+  - `src/adapters/webgpu-adapter.ts` — replaced manual greedy argmax with `sampleToken()` integration; added optional `sampling: SamplingConfig` to generate options; defaults to greedy (`temperature: 0`) for backward compatibility
+  - `src/index.ts` — added exports for all sampling functions and types
+- **Learnings for future iterations:**
+  - All sampling operations run on CPU after logits readback from GPU — no GPU kernels needed for sampling
+  - Repetition penalty divides positive logits and multiplies negative logits by the penalty factor — both directions make repeated tokens less likely
+  - Top-k uses sorted indices to find the k highest logits; top-p computes softmax then cumulative probability to find the nucleus
+  - `sampleToken()` pipeline order: repetition penalty → greedy shortcut (temp=0) → temperature → top-k → top-p → softmax → multinomial
+  - WebGPUAdapter defaults to greedy decoding (`temperature: 0`) when no sampling config is provided, maintaining backward compatibility with existing tests
+  - `multinomialSample()` accepts an optional `random` parameter for deterministic testing
+---
+
+## 2026-03-22 - US-118
+- Implemented early-exit model weight conversion CLI tool with safetensors writer and fp16 quantization
+- Files changed:
+  - `src/tools/safetensors-writer.ts` (new) — `parseSafetensorsWithData()`, `buildSafetensors()`, `float32ToFloat16Buffer()`, `float16BitsToFloat32()`, `dtypeByteSize()`; `WritableTensor` interface
+  - `src/tools/early-exit-converter.ts` (new) — `detectLayerSkipCheckpoint()`, `detectArchitectureFamily()`, `getEarlyExitSourceTensors()`, `convertToEarlyExit()`, `formatConvertStats()`; `ConvertOptions`, `ConvertResult`, `ConvertStats`, `EarlyExitSourceTensors` interfaces
+  - `src/tools/__tests__/early-exit-converter.test.ts` (new) — 58 tests covering safetensors round-trip, fp16 conversion (normal/inf/nan/overflow/underflow), dtype sizes, LayerSkip detection, architecture family detection (config + tensor name fallback), source tensor mapping (Llama/BERT/GPT), standard Llama conversion (weight tying), BERT conversion (with bias), weight tying fallback (missing lm_head), LayerSkip preservation, fp16 quantization (size halving, value accuracy, non-F32 passthrough), data isolation, end-to-end round-trips, stats formatting
+  - `scripts/convert-early-exit.ts` (new) — CLI entry point: `tsx scripts/convert-early-exit.ts <input> [--output <dir>] [--quantize]`; supports HuggingFace model ID or local safetensors path
+  - `src/index.ts` — added exports for safetensors-writer and early-exit-converter modules
+- **Learnings for future iterations:**
+  - Safetensors format: `[8 bytes LE uint64 header_size][JSON header][tensor data]`; data_offsets are relative to start of data section (after header)
+  - Python safetensors convention: tensors sorted alphabetically by name in header JSON; match this for deterministic output
+  - Float32→Float16 conversion: rebias exponent (f32 bias 127 → f16 bias 15); truncate mantissa from 23 to 10 bits; handle overflow→Inf, underflow→subnormal/zero, special values (Inf/NaN)
+  - Weight tying for early-exit: copy final norm (`model.norm.weight`) + LM head (`lm_head.weight`) as `early_exit.norm.weight` / `early_exit.lm_head.weight`; if `lm_head.weight` missing, fall back to embedding weight
+  - LayerSkip detection: check for tensor names starting with `early_exit.` or containing `.early_exit.`
+  - Architecture detection hierarchy: `architectures` field → `model_type` field → tensor name prefix patterns
+  - BERT has norm bias, Llama (RMSNorm) does not — early-exit converter must handle both
+  - Core conversion logic should be pure functions working on `ArrayBuffer`/`Map` for browser compatibility; file I/O stays in CLI script
+---
+
+## 2026-03-22 - US-119
+- Implemented progressive inference quality tracking with task-specific confidence scores
+- Files changed:
+  - `src/webgpu/quality-tracker.ts` (new) — `QualityTracker` class with `record()`, `getHistory()`, `clear()`; `cosineSimilarity()` helper; `QualityTask` and `QualityRecordOptions` types
+  - `src/webgpu/__tests__/quality-tracker.test.ts` (new) — 26 tests covering cosine similarity, generation/classification/embedding confidence computation, history management, clear/reset
+  - `src/adapters/webgpu-adapter.ts` — added `lastTokenProbability` getter; store probability from `sampleToken` during generation
+  - `src/progressive-model.ts` — integrated `QualityTracker`; added `getQualityHistory()` public method; `emitQualityIfWebGPU` now computes task-specific confidence (generation: token probability, classification: top class score, embedding: cosine similarity vs previous)
+  - `src/__tests__/progressive-model.test.ts` — updated quality event tests for task-specific confidence; added tests for `getQualityHistory()`, disposal clearing, non-webgpu backend
+  - `src/index.ts` — added exports for `QualityTracker`, `cosineSimilarity`, `QualityTask`, `QualityRecordOptions`
+- **Learnings for future iterations:**
+  - QualityTracker confidence strategies: generation uses token probability from sampling (falls back to layer ratio), classification uses max class score, embedding uses cosine similarity between consecutive outputs
+  - Embedding confidence is 0 on first inference (no previous to compare) — tests must account for this
+  - `WebGPUAdapter.lastTokenProbability` exposes the probability from the most recent `sampleToken` call; the mock adapter in tests needs this property too
+  - When testing cosine similarity with Float32Array values, use `toBeCloseTo()` due to floating-point precision (e.g., cos_sim of identical vectors may be 0.9999999... not exactly 1.0)
+---
+
+## 2026-03-22 - US-120
+- Implemented live progressive WebGPU inference demo page
+- Files changed:
+  - `demo/index.html` — added tab navigation (Cascade Demo / Progressive WebGPU Inference), new WebGPU tab with: text input + generate button, side-by-side progressive vs standard panels, layer map, layers indicator, quality graph canvas, event log
+  - `demo/src/webgpu-demo.ts` (new) — full demo logic: WebGPU availability check, progressive inference runner (hooks into `download:progress`, `layer:ready`, `progressive:quality`, `cascade:*` events), standard runner (waits for full download), canvas-based quality graph (plots confidence over time with layer annotations), side-by-side comparison with waiting spinner
+  - `demo/src/main.ts` — added tab switching logic, imports and initializes WebGPU tab
+  - `demo/src/style.css` — added styles for: tab navigation, WebGPU notice banner, layers indicator, waiting spinner, quality graph section, generated text display
+  - `demo/tsconfig.json` — added `@webgpu/types` to types array (fixes pre-existing typecheck errors)
+  - `demo/package.json` — pre-existing changes: added dependencies for demo
+  - `src/adapters/transformers-adapter.ts` — pre-existing: added `TransformersAdapterOptions` with `onProgress` callback
+  - `src/adapters/__tests__/transformers-adapter.test.ts` — pre-existing: updated tests for progress callback
+  - `src/cascade/orchestrator.ts` — pre-existing: load full adapter directly alongside progressive loader
+  - `src/cascade/__tests__/orchestrator.test.ts` — pre-existing: updated tests for dual loading
+- **Learnings for future iterations:**
+  - Demo tsconfig needs `"types": ["@webgpu/types"]` to resolve WebGPU types pulled in transitively through `progressive-inference` alias
+  - Tab navigation: use `data-tab` attribute on buttons, toggle `.tab-content-active` class on content divs
+  - Canvas quality graph: use `devicePixelRatio` scaling for crisp rendering on HiDPI displays; `getBoundingClientRect()` for CSS-sized dimensions
+  - For re-running inference as layers arrive, use debounced `setTimeout` (500ms) on `layer:ready` to avoid hammering the GPU during rapid layer loads
+  - `ProgressiveModel.state` returns `CascadeState` ('idle', 'preview-ready', 'full-ready', 'transitioned') — use this to check if full model is ready before resolving the demo promise
+  - Browser verification not possible without browser tools — note in progress for manual testing
+---

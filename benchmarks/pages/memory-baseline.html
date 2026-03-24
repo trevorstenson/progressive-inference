@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Memory Benchmark - Baseline</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "@huggingface/transformers": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3"
+    }
+  }
+  </script>
+</head>
+<body>
+  <h1>Memory Benchmark - Standard Transformers.js Baseline</h1>
+  <pre id="log"></pre>
+  <script type="module">
+    const logEl = document.getElementById('log');
+    const print = (msg) => { logEl.textContent += msg + '\n'; };
+
+    // --- WebGPU buffer tracking (optional) ---
+    let gpuAllocated = 0;
+    let peakGpuAllocation = 0;
+
+    if (typeof GPUDevice !== 'undefined' && GPUDevice.prototype.createBuffer) {
+      const origCreate = GPUDevice.prototype.createBuffer;
+      GPUDevice.prototype.createBuffer = function(desc) {
+        const buffer = origCreate.call(this, desc);
+        const size = desc.size || 0;
+        gpuAllocated += size;
+        if (gpuAllocated > peakGpuAllocation) peakGpuAllocation = gpuAllocated;
+        buffer.__trackedSize = size;
+        return buffer;
+      };
+
+      const origDestroy = GPUBuffer.prototype.destroy;
+      GPUBuffer.prototype.destroy = function() {
+        if (this.__trackedSize) {
+          gpuAllocated -= this.__trackedSize;
+        }
+        return origDestroy.call(this);
+      };
+      print('WebGPU buffer tracking installed');
+    } else {
+      print('WebGPU not available - GPU tracking disabled');
+    }
+
+    // --- Memory measurement ---
+    const heapSamples = [];
+    let peakHeap = 0;
+
+    async function measureHeap() {
+      if (typeof performance.measureUserAgentSpecificMemory === 'function') {
+        try {
+          const mem = await performance.measureUserAgentSpecificMemory();
+          return mem.bytes;
+        } catch (e) {
+          // fallthrough
+        }
+      }
+      if (performance.memory) {
+        return performance.memory.usedJSHeapSize;
+      }
+      return null;
+    }
+
+    async function sampleMemory(startTime) {
+      const bytes = await measureHeap();
+      if (bytes !== null) {
+        heapSamples.push({ timeMs: performance.now() - startTime, bytes });
+        if (bytes > peakHeap) peakHeap = bytes;
+      }
+      return bytes;
+    }
+
+    // --- Main benchmark ---
+    const startTime = performance.now();
+    print(`[0ms] Cross-origin isolated: ${self.crossOriginIsolated}`);
+    print('[0ms] Starting memory benchmark (baseline - standard Transformers.js)...');
+
+    try {
+      // Measure idle memory
+      const idleHeap = await sampleMemory(startTime);
+      print(`[${(performance.now() - startTime).toFixed(0)}ms] Idle heap: ${idleHeap !== null ? (idleHeap / 1024 / 1024).toFixed(2) + ' MB' : 'N/A'}`);
+
+      // Start periodic sampling
+      const sampleInterval = setInterval(() => sampleMemory(startTime), 500);
+
+      // Load model the standard way
+      const { pipeline } = await import('@huggingface/transformers');
+      print(`[${(performance.now() - startTime).toFixed(0)}ms] Transformers.js imported`);
+
+      // Load the full model directly (same model the progressive approach uses as "full")
+      const embedPipeline = await pipeline('feature-extraction', 'Xenova/bge-base-en-v1.5');
+      print(`[${(performance.now() - startTime).toFixed(0)}ms] Model loaded`);
+
+      // Sample after load
+      await sampleMemory(startTime);
+
+      // Run inference to reach steady state
+      for (let i = 0; i < 5; i++) {
+        await embedPipeline('The quick brown fox jumps over the lazy dog.', { pooling: 'mean', normalize: true });
+      }
+      print(`[${(performance.now() - startTime).toFixed(0)}ms] Steady-state inference complete`);
+
+      // Stop sampling, take final measurement
+      clearInterval(sampleInterval);
+      const steadyStateHeap = await sampleMemory(startTime);
+      print(`[${(performance.now() - startTime).toFixed(0)}ms] Steady-state heap: ${steadyStateHeap !== null ? (steadyStateHeap / 1024 / 1024).toFixed(2) + ' MB' : 'N/A'}`);
+      print(`Peak heap: ${peakHeap > 0 ? (peakHeap / 1024 / 1024).toFixed(2) + ' MB' : 'N/A'}`);
+      print(`Peak GPU allocation: ${peakGpuAllocation > 0 ? (peakGpuAllocation / 1024 / 1024).toFixed(2) + ' MB' : '0 (no WebGPU)'}`);
+
+      if (typeof embedPipeline.dispose === 'function') embedPipeline.dispose();
+
+      window.__BENCHMARK_RESULTS__ = {
+        approach: 'baseline',
+        idleHeap: idleHeap,
+        peakHeap: peakHeap,
+        steadyStateHeap: steadyStateHeap,
+        peakGpuAllocation: peakGpuAllocation,
+        gpuAvailable: typeof GPUDevice !== 'undefined',
+        heapSamples: heapSamples,
+        totalTimeMs: performance.now() - startTime,
+      };
+
+      print('\nDone!');
+    } catch (err) {
+      print(`ERROR: ${err.message}\n${err.stack}`);
+      window.__BENCHMARK_RESULTS__ = { error: err.message };
+    }
+  </script>
+</body>
+</html>

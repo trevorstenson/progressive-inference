@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["@webgpu/types"],
+    "outDir": "./dist",
+    "noEmit": true,
+    "paths": {
+      "progressive-inference": ["../src/index.ts"]
+    }
+  },
+  "include": ["src", "../src/adapters/*.d.ts"]
+}

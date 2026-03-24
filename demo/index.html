@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Progressive Inference Demo</title>
+  <link rel="stylesheet" href="/src/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "@huggingface/transformers": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3/dist/transformers.min.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="header">
+    <h1>progressive-inference.js</h1>
+    <p class="subtitle">Useful ML output before a model finishes downloading</p>
+  </header>
+
+  <nav class="tab-nav">
+    <button class="tab-btn tab-btn-active" data-tab="cascade">Cascade Demo</button>
+    <button class="tab-btn" data-tab="webgpu">Progressive WebGPU Inference</button>
+  </nav>
+
+  <!-- ═══════════════════════════════════════════════════════════════ -->
+  <!-- TAB: Cascade Demo (existing)                                   -->
+  <!-- ═══════════════════════════════════════════════════════════════ -->
+  <div class="tab-content tab-content-active" id="tab-cascade">
+
+  <div class="controls">
+    <div class="control-group">
+      <label for="task-select">Task</label>
+      <select id="task-select">
+        <option value="embeddings">Embeddings</option>
+        <option value="classification">Classification</option>
+        <option value="generation" disabled>Text Generation (coming soon)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label for="throttle-select">Network Simulation</label>
+      <select id="throttle-select">
+        <option value="none">No throttle (use DevTools)</option>
+        <option value="broadband">Broadband (50 Mbps)</option>
+        <option value="slow">Slow (5 Mbps)</option>
+        <option value="4g">4G (1.5 Mbps)</option>
+      </select>
+      <span class="throttle-notice">For accurate throttling, use browser DevTools Network tab</span>
+    </div>
+    <div class="control-group control-group-wide">
+      <label for="text-input">Input Text</label>
+      <input id="text-input" type="text" value="The quick brown fox jumps over the lazy dog" placeholder="Enter text to embed or classify..." />
+    </div>
+    <button id="start-btn" class="btn-start">Start</button>
+  </div>
+
+  <div class="panels">
+    <div class="panel" id="panel-progressive">
+      <div class="panel-header-row">
+        <h2 class="panel-title">Progressive</h2>
+        <span class="model-badge" id="prog-badge">Idle</span>
+      </div>
+      <div class="panel-status">
+        <span class="status-label">Status:</span>
+        <span class="status-value" id="prog-status">Idle</span>
+      </div>
+      <div class="progress-bar-container">
+        <div class="progress-bar" id="prog-progress-bar"></div>
+        <span class="progress-text" id="prog-progress-text">0%</span>
+      </div>
+      <div class="progress-details" id="prog-progress-details"></div>
+      <div class="layer-map-section">
+        <div class="layer-map-label">Layer Map</div>
+        <div class="layer-map" id="prog-layer-map">
+          <span class="layer-map-placeholder">Layers will appear during download</span>
+        </div>
+        <div class="layer-map-legend">
+          <span class="legend-item"><span class="legend-box legend-pending"></span>Pending</span>
+          <span class="legend-item"><span class="legend-box legend-downloading"></span>Downloading</span>
+          <span class="legend-item"><span class="legend-box legend-loaded"></span>Loaded</span>
+        </div>
+      </div>
+      <div class="timer-row">
+        <span class="timer-label">Time to first result:</span>
+        <span class="timer-value" id="prog-timer">—</span>
+      </div>
+      <div class="result-area" id="prog-result">
+        <span class="result-placeholder">Results will appear here</span>
+      </div>
+    </div>
+
+    <div class="panel" id="panel-standard">
+      <div class="panel-header-row">
+        <h2 class="panel-title">Standard</h2>
+        <span class="model-badge model-badge-idle" id="std-badge">Idle</span>
+      </div>
+      <div class="panel-status">
+        <span class="status-label">Status:</span>
+        <span class="status-value" id="std-status">Idle</span>
+      </div>
+      <div class="progress-bar-container">
+        <div class="progress-bar" id="std-progress-bar"></div>
+        <span class="progress-text" id="std-progress-text">0%</span>
+      </div>
+      <div class="timer-row">
+        <span class="timer-label">Time to first result:</span>
+        <span class="timer-value" id="std-timer">—</span>
+      </div>
+      <div class="result-area" id="std-result">
+        <span class="result-placeholder">Results will appear here</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="console-section" id="console-section">
+    <div class="console-header">
+      <span class="console-title">Event Log</span>
+      <button class="console-clear-btn" id="console-clear-btn">Clear</button>
+    </div>
+    <div class="console-log" id="console-log"></div>
+  </div>
+
+  </div><!-- end tab-cascade -->
+
+  <!-- ═══════════════════════════════════════════════════════════════ -->
+  <!-- TAB: Progressive WebGPU Inference                              -->
+  <!-- ═══════════════════════════════════════════════════════════════ -->
+  <div class="tab-content" id="tab-webgpu">
+
+  <div class="webgpu-notice" id="webgpu-notice" style="display:none;">
+    <span class="webgpu-notice-icon">!</span>
+    <span>WebGPU is not available in this browser. This demo requires Chrome 113+ or Edge 113+ with WebGPU enabled.</span>
+  </div>
+
+  <div class="controls">
+    <div class="control-group">
+      <label for="wg-task-select">Task</label>
+      <select id="wg-task-select">
+        <option value="classification">Classification</option>
+        <option value="embeddings">Embeddings</option>
+        <option value="generation">Text Generation</option>
+      </select>
+    </div>
+    <div class="control-group control-group-wide">
+      <label for="wg-text-input">Input Text</label>
+      <input id="wg-text-input" type="text" value="This movie was absolutely fantastic and I loved every minute of it" placeholder="Enter text..." />
+    </div>
+    <button id="wg-start-btn" class="btn-start">Generate</button>
+  </div>
+
+  <div class="panels">
+    <!-- Progressive panel -->
+    <div class="panel" id="wg-panel-progressive">
+      <div class="panel-header-row">
+        <h2 class="panel-title">Progressive (WebGPU)</h2>
+        <span class="model-badge" id="wg-prog-badge">Idle</span>
+      </div>
+      <div class="panel-status">
+        <span class="status-label">Status:</span>
+        <span class="status-value" id="wg-prog-status">Idle</span>
+      </div>
+      <div class="progress-bar-container">
+        <div class="progress-bar" id="wg-prog-progress-bar"></div>
+        <span class="progress-text" id="wg-prog-progress-text">0%</span>
+      </div>
+      <div class="progress-details" id="wg-prog-progress-details"></div>
+      <div class="layer-map-section">
+        <div class="layer-map-label">Layer Map</div>
+        <div class="layer-map" id="wg-prog-layer-map">
+          <span class="layer-map-placeholder">Layers will appear during download</span>
+        </div>
+        <div class="layer-map-legend">
+          <span class="legend-item"><span class="legend-box legend-pending"></span>Pending</span>
+          <span class="legend-item"><span class="legend-box legend-downloading"></span>Downloading</span>
+          <span class="legend-item"><span class="legend-box legend-loaded"></span>Loaded</span>
+        </div>
+      </div>
+      <div class="wg-layers-indicator" id="wg-layers-indicator">
+        Layers: <span id="wg-layers-used">0</span> / <span id="wg-layers-total">0</span>
+      </div>
+      <div class="timer-row">
+        <span class="timer-label">Time to first result:</span>
+        <span class="timer-value" id="wg-prog-timer">&mdash;</span>
+      </div>
+      <div class="result-area wg-result-area" id="wg-prog-result">
+        <span class="result-placeholder">Output will update in real-time as layers download</span>
+      </div>
+    </div>
+
+    <!-- Standard (wait for full download) panel -->
+    <div class="panel" id="wg-panel-standard">
+      <div class="panel-header-row">
+        <h2 class="panel-title">Standard (Wait for Full Download)</h2>
+        <span class="model-badge model-badge-idle" id="wg-std-badge">Idle</span>
+      </div>
+      <div class="panel-status">
+        <span class="status-label">Status:</span>
+        <span class="status-value" id="wg-std-status">Idle</span>
+      </div>
+      <div class="progress-bar-container">
+        <div class="progress-bar" id="wg-std-progress-bar"></div>
+        <span class="progress-text" id="wg-std-progress-text">0%</span>
+      </div>
+      <div class="timer-row">
+        <span class="timer-label">Time to first result:</span>
+        <span class="timer-value timer-running" id="wg-std-timer">&mdash;</span>
+      </div>
+      <div class="wg-waiting-message" id="wg-waiting-message" style="display:none;">
+        <div class="wg-waiting-spinner"></div>
+        <span>Waiting for full model download before inference...</span>
+      </div>
+      <div class="result-area wg-result-area" id="wg-std-result">
+        <span class="result-placeholder">No output until model fully downloads</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quality Graph -->
+  <div class="wg-quality-section">
+    <div class="wg-quality-header">
+      <span class="wg-quality-title">Quality Over Time</span>
+      <span class="wg-quality-subtitle" id="wg-quality-subtitle">Confidence improves as more layers become available</span>
+    </div>
+    <div class="wg-quality-graph-container">
+      <canvas id="wg-quality-canvas" width="800" height="200"></canvas>
+    </div>
+  </div>
+
+  <!-- Event Log -->
+  <div class="console-section" id="wg-console-section">
+    <div class="console-header">
+      <span class="console-title">Event Log</span>
+      <button class="console-clear-btn" id="wg-console-clear-btn">Clear</button>
+    </div>
+    <div class="console-log" id="wg-console-log"></div>
+  </div>
+
+  </div><!-- end tab-webgpu -->
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Demo build & deps
+demo/dist/
+demo/node_modules/
+demo/package-lock.json
+
+# OS files
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment
+.env
+.env.*
+
+# Ralph automation
+scripts/ralph/
+tasks/
+
+# Lock file (root)
+package-lock.json
+
+# Archive
+archive/

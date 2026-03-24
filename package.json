@@ -1,0 +1,56 @@
+{
+  "name": "progressive-inference",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "ML inference output before a model finishes downloading — speculative cascade with progressive safetensors loading",
+  "main": "dist/index.cjs",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "typecheck:bench": "tsc --noEmit -p benchmarks/tsconfig.json",
+    "bench:server": "tsx benchmarks/server.ts",
+    "bench:ttfuo": "tsx benchmarks/ttfuo.ts",
+    "bench:quality": "tsx benchmarks/quality.ts",
+    "bench:memory": "tsx benchmarks/memory.ts",
+    "demo:dev": "npm --prefix demo run dev",
+    "demo:build": "npm --prefix demo run build"
+  },
+  "license": "MIT",
+  "peerDependencies": {
+    "@huggingface/transformers": ">=3.0.0",
+    "@mlc-ai/web-llm": ">=0.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@huggingface/transformers": {
+      "optional": true
+    },
+    "@mlc-ai/web-llm": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "@webgpu/types": "^0.1.69",
+    "playwright": "^1.58.2",
+    "tsup": "^8.0.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.4.0",
+    "vitest": "^2.0.0"
+  }
+}
