@@ -154,9 +154,9 @@ describe('early-exit-head', () => {
       const code = generateL2NormalizeShader(false);
 
       expect(code).toContain('array<f32>');
-      expect(code).toContain(`var<workgroup> shared: array<f32, ${POOL_WORKGROUP_SIZE}>`);
+      expect(code).toContain(`var<workgroup> wg_scratch: array<f32, ${POOL_WORKGROUP_SIZE}>`);
       expect(code).toContain('val * val');
-      expect(code).toContain('sqrt(shared[0] + f32(1e-12))');
+      expect(code).toContain('sqrt(wg_scratch[0] + f32(1e-12))');
       expect(code).toContain('workgroupBarrier()');
       expect(code).not.toContain('enable f16');
     });
@@ -166,7 +166,7 @@ describe('early-exit-head', () => {
 
       expect(code).toContain('enable f16;');
       expect(code).toContain('array<f16>');
-      expect(code).toContain('sqrt(shared[0] + f16(1e-12))');
+      expect(code).toContain('sqrt(wg_scratch[0] + f16(1e-12))');
     });
 
     it('uses halving reduction loop', () => {

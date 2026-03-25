@@ -113,7 +113,7 @@ export function generateL2NormalizeShader(useF16: boolean): string {
 
 const WORKGROUP_SIZE: u32 = ${POOL_WORKGROUP_SIZE}u;
 
-var<workgroup> shared: array<${ftype}, ${POOL_WORKGROUP_SIZE}>;
+var<workgroup> wg_scratch: array<${ftype}, ${POOL_WORKGROUP_SIZE}>;
 
 @compute @workgroup_size(${POOL_WORKGROUP_SIZE}, 1, 1)
 fn main(
@@ -127,16 +127,16 @@ fn main(
     let val = input[i];
     localSumSq = localSumSq + val * val;
   }
-  shared[tid] = localSumSq;
+  wg_scratch[tid] = localSumSq;
   workgroupBarrier();
 
   for (var s: u32 = WORKGROUP_SIZE / 2u; s > 0u; s = s / 2u) {
     if (tid < s) {
-      shared[tid] = shared[tid] + shared[tid + s];
+      wg_scratch[tid] = wg_scratch[tid] + wg_scratch[tid + s];
     }
     workgroupBarrier();
   }
-  let invNorm = ${ftype}(1.0) / sqrt(shared[0] + ${ftype}(1e-12));
+  let invNorm = ${ftype}(1.0) / sqrt(wg_scratch[0] + ${ftype}(1e-12));
   workgroupBarrier();
 
   // Normalize

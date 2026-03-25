@@ -42,17 +42,33 @@ export interface WebGPUAdapterOptions {
   labels?: string[];
 }
 
+// ─── Tensor name prefix stripping ─────────────────────────────────────
+
+/** Known model-specific prefixes that should be stripped from tensor names */
+const MODEL_PREFIXES = ['distilbert.', 'bert.', 'roberta.'];
+
+function stripModelPrefix(name: string): string {
+  for (const prefix of MODEL_PREFIXES) {
+    if (name.startsWith(prefix)) {
+      return name.slice(prefix.length);
+    }
+  }
+  return name;
+}
+
 // ─── Embedding tensor name mapping ────────────────────────────────────
 
-function getEmbeddingTensorName(arch: 'llama' | 'bert'): string {
+type ArchFamily = 'llama' | 'bert' | 'distilbert';
+
+function getEmbeddingTensorName(arch: ArchFamily): string {
   return arch === 'llama' ? 'model.embed_tokens.weight' : 'embeddings.word_embeddings.weight';
 }
 
-function getPositionEmbeddingTensorName(arch: 'llama' | 'bert'): string | undefined {
-  return arch === 'bert' ? 'embeddings.position_embeddings.weight' : undefined;
+function getPositionEmbeddingTensorName(arch: ArchFamily): string | undefined {
+  return arch !== 'llama' ? 'embeddings.position_embeddings.weight' : undefined;
 }
 
-function getFinalNormTensorNames(arch: 'llama' | 'bert'): { weight: string; bias?: string } {
+function getFinalNormTensorNames(arch: ArchFamily): { weight: string; bias?: string } {
   if (arch === 'llama') {
     return { weight: 'model.norm.weight' };
   }
@@ -122,6 +138,25 @@ export class WebGPUAdapter extends BackendAdapter {
    * set up the progressive pipeline, and subscribe to loader events.
    */
   async load(): Promise<void> {
+    // Subscribe to loader events IMMEDIATELY before any async work, to avoid
+    // missing events that fire while we set up the GPU device / fetch config.
+    // Buffer received layer data until the buffer manager is ready.
+    const pendingLayers: { layer: string; tensors: Map<string, ArrayBuffer> }[] = [];
+    let loaderError: Error | null = null;
+    let loaderComplete = false;
+
+    if (this.loader) {
+      this.loader.on('layer:ready', (data) => {
+        if (this.bufferManager) {
+          this.onLayerReady(data);
+        } else {
+          pendingLayers.push(data);
+        }
+      });
+      this.loader.on('error', (err) => { loaderError = err; });
+      this.loader.on('complete', () => { loaderComplete = true; });
+    }
+
     // 1. Initialize WebGPU device
     const { device, capabilities } = await initWebGPUDevice();
     this.device = device;
@@ -142,7 +177,10 @@ export class WebGPUAdapter extends BackendAdapter {
     const arch = this.archFamily();
     const numLayers = modelConfig.numHiddenLayers;
     this._layersTotal = numLayers;
-    const useF16 = capabilities.supportsF16;
+    // F16 requires converting F32 safetensors weights to F16 on upload.
+    // Disable for now since standard HuggingFace models store F32 weights
+    // and we don't have F32→F16 conversion implemented yet.
+    const useF16 = false;
 
     // 5. Create shared TransformerBlock config
     this.blockConfig = {
@@ -162,8 +200,19 @@ export class WebGPUAdapter extends BackendAdapter {
     // 6. Initialize blocks array (null until weights arrive)
     this.blocks = new Array(numLayers).fill(null);
 
-    // 7. Create early-exit head
+    // 7. Auto-detect labels from model config if available
     const exitTask = this.earlyExitTask();
+    if (modelConfig.id2label && exitTask === 'classification') {
+      const entries = Object.entries(modelConfig.id2label).sort(
+        ([a], [b]) => Number(a) - Number(b),
+      );
+      this.numLabels = entries.length;
+      if (!this.labels) {
+        this.labels = entries.map(([, label]) => label);
+      }
+    }
+
+    // 8. Create early-exit head
     const earlyExitConfig: EarlyExitHeadConfig = {
       hiddenSize: modelConfig.hiddenSize,
       task: exitTask,
@@ -172,23 +221,63 @@ export class WebGPUAdapter extends BackendAdapter {
       useF16,
       vocabSize: exitTask === 'generation' ? modelConfig.vocabSize : undefined,
       numLabels: exitTask === 'classification' ? this.numLabels : undefined,
-      pooling: arch === 'bert' ? 'cls' : 'mean',
+      pooling: (arch === 'bert' || arch === 'distilbert') ? 'cls' : 'mean',
       normalize: exitTask === 'embedding',
     };
     this.earlyExitHead = new EarlyExitHead(device, earlyExitConfig);
 
-    // 8. Create progressive pipeline
+    // 9. Create progressive pipeline
     this.pipeline = new ProgressivePipeline(numLayers, this.earlyExitHead);
 
-    // 9. Create embedding pipeline
+    // 10. Create embedding pipeline
     this.embeddingPipeline = createEmbeddingPipeline(device, {
       useF16,
-      withPositionalEmbedding: arch === 'bert',
+      withPositionalEmbedding: arch === 'bert' || arch === 'distilbert',
     });
 
-    // 10. Subscribe to loader layer:ready events
+    // 11. Process any layer events that arrived during async setup
+    for (const data of pendingLayers) {
+      this.onLayerReady(data);
+    }
+
+    // 12. Wait for minimum required weights before reporting ready (if using a loader).
+    // Need: embeddings, final norm, and task head (classifier/lm_head) weights.
     if (this.loader) {
-      this.loader.on('layer:ready', (data) => this.onLayerReady(data));
+      const requiredTensors: string[] = [getEmbeddingTensorName(arch)];
+      const normNames = getFinalNormTensorNames(arch);
+      requiredTensors.push(normNames.weight);
+      if (exitTask === 'classification') {
+        const cls = getClassifierTensorNames();
+        requiredTensors.push(cls.weight);
+      } else if (exitTask === 'generation') {
+        requiredTensors.push(getLMHeadTensorName());
+      }
+
+      const allRequiredReady = () =>
+        requiredTensors.every((t) => this.bufferManager!.hasTensor(t));
+
+      if (!allRequiredReady()) {
+        if (loaderError) {
+          throw new Error(`Progressive loader failed before required weights were available: ${(loaderError as Error).message}`);
+        }
+        if (loaderComplete) {
+          throw new Error('Progressive loader completed but required weights were not provided');
+        }
+        await new Promise<void>((resolve, reject) => {
+          const check = () => {
+            if (allRequiredReady()) resolve();
+          };
+          this.loader!.on('layer:ready', () => check());
+          this.loader!.on('error', (err) => reject(new Error(`Progressive loader failed: ${err.message}`)));
+          this.loader!.on('complete', () => {
+            if (!allRequiredReady()) {
+              reject(new Error('Progressive loader completed but required weights were not provided'));
+            } else {
+              resolve();
+            }
+          });
+        });
+      }
     }
 
     this.ready = true;
@@ -282,7 +371,8 @@ export class WebGPUAdapter extends BackendAdapter {
     if (!this.bufferManager || !this.device) return;
 
     for (const [name, arrayBuffer] of data.tensors) {
-      this.bufferManager.uploadTensor(name, arrayBuffer, 'float32', [arrayBuffer.byteLength / 4]);
+      const normalizedName = stripModelPrefix(name);
+      this.bufferManager.uploadTensor(normalizedName, arrayBuffer, 'float32', [arrayBuffer.byteLength / 4]);
     }
 
     this.updateBlocks();
@@ -325,9 +415,11 @@ export class WebGPUAdapter extends BackendAdapter {
     }
   }
 
-  private archFamily(): 'llama' | 'bert' {
+  private archFamily(): ArchFamily {
     const family = this.modelConfig!.architecture.family;
-    return family === 'llama' ? 'llama' : 'bert';
+    if (family === 'llama') return 'llama';
+    if (family === 'distilbert') return 'distilbert';
+    return 'bert';
   }
 
   private earlyExitTask(): EarlyExitTask {
@@ -384,7 +476,7 @@ export class WebGPUAdapter extends BackendAdapter {
     const device = this.device!;
     const modelConfig = this.modelConfig!;
     const arch = this.archFamily();
-    const useF16 = this.capabilities!.supportsF16;
+    const useF16 = false; // Must match load()-time setting
     const bpe = useF16 ? 2 : 4;
     const seqLen = tokenIds.length;
 
@@ -424,8 +516,8 @@ export class WebGPUAdapter extends BackendAdapter {
       hiddenSize: modelConfig.hiddenSize,
     };
 
-    // Add positional embedding for BERT
-    if (arch === 'bert') {
+    // Add positional embedding for BERT / DistilBERT
+    if (arch === 'bert' || arch === 'distilbert') {
       const posEmbName = getPositionEmbeddingTensorName(arch);
       if (posEmbName && this.bufferManager!.hasTensor(posEmbName)) {
         embParams.positionEmbedding = this.bufferManager!.getBuffer(posEmbName);

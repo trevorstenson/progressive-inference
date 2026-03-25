@@ -42,7 +42,7 @@ export function generateSoftmaxShader(options: SoftmaxPipelineOptions): string {
 
 const WORKGROUP_SIZE: u32 = ${SOFTMAX_WORKGROUP_SIZE}u;
 
-var<workgroup> shared: array<${ftype}, ${SOFTMAX_WORKGROUP_SIZE}>;
+var<workgroup> wg_scratch: array<${ftype}, ${SOFTMAX_WORKGROUP_SIZE}>;
 
 @compute @workgroup_size(${SOFTMAX_WORKGROUP_SIZE}, 1, 1)
 fn main(
@@ -63,16 +63,16 @@ fn main(
   for (var i = tid; i < dims.cols; i = i + WORKGROUP_SIZE) {
     localMax = max(localMax, input[rowOffset + i]);
   }
-  shared[tid] = localMax;
+  wg_scratch[tid] = localMax;
   workgroupBarrier();
 
   for (var s: u32 = WORKGROUP_SIZE / 2u; s > 0u; s = s / 2u) {
     if (tid < s) {
-      shared[tid] = max(shared[tid], shared[tid + s]);
+      wg_scratch[tid] = max(wg_scratch[tid], wg_scratch[tid + s]);
     }
     workgroupBarrier();
   }
-  let rowMax = shared[0];
+  let rowMax = wg_scratch[0];
   workgroupBarrier();
 
   // ---- Pass 2: compute exp(x - max), sum, and normalize ----
@@ -82,16 +82,16 @@ fn main(
     output[rowOffset + i] = val;
     localSum = localSum + val;
   }
-  shared[tid] = localSum;
+  wg_scratch[tid] = localSum;
   workgroupBarrier();
 
   for (var s: u32 = WORKGROUP_SIZE / 2u; s > 0u; s = s / 2u) {
     if (tid < s) {
-      shared[tid] = shared[tid] + shared[tid + s];
+      wg_scratch[tid] = wg_scratch[tid] + wg_scratch[tid + s];
     }
     workgroupBarrier();
   }
-  let rowSum = shared[0];
+  let rowSum = wg_scratch[0];
   workgroupBarrier();
 
   for (var i = tid; i < dims.cols; i = i + WORKGROUP_SIZE) {

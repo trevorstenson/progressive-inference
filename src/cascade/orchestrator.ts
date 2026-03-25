@@ -39,6 +39,8 @@ export class CascadeOrchestrator {
   private loader: ProgressiveLoader;
   private inFlightCount = 0;
   private drainResolve: (() => void) | null = null;
+  private loaderComplete = false;
+  private fullAdapterLoaded = false;
 
   readonly events = new TypedEventEmitter<CascadeOrchestratorEvents>();
 
@@ -72,7 +74,8 @@ export class CascadeOrchestrator {
     });
 
     this.loader.on('complete', () => {
-      this.onFullModelReady();
+      this.loaderComplete = true;
+      this.tryTransitionToFull();
     });
 
     // Start preview model load and progressive download concurrently
@@ -92,10 +95,9 @@ export class CascadeOrchestrator {
     });
 
     // Also load the full adapter directly (standard Transformers.js / WebLLM path).
-    // Whichever completes first (loader or adapter) triggers the transition;
-    // onFullModelReady() is idempotent so the second signal is harmless.
     this.fullAdapter.load().then(() => {
-      this.onFullModelReady();
+      this.fullAdapterLoaded = true;
+      this.tryTransitionToFull();
     }).catch(() => {
       // Full adapter load failed; rely on progressive loader path
     });
@@ -140,6 +142,16 @@ export class CascadeOrchestrator {
         this.drainResolve();
         this.drainResolve = null;
       }
+    }
+  }
+
+  /**
+   * Check if both conditions for full model readiness are met:
+   * the loader has completed AND the full adapter has loaded.
+   */
+  private tryTransitionToFull(): void {
+    if (this.loaderComplete && this.fullAdapterLoaded) {
+      this.onFullModelReady();
     }
   }
 

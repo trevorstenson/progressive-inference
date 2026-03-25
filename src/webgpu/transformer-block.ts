@@ -82,7 +82,7 @@ export type WeightMappingKey = keyof TransformerBlockWeights;
  * Maps logical weight names to architecture-specific tensor names for a given layer.
  */
 export function getBlockWeightMapping(
-  architecture: 'bert' | 'llama',
+  architecture: 'bert' | 'llama' | 'distilbert',
   layerIndex: number,
 ): Partial<Record<WeightMappingKey, string>> {
   if (architecture === 'llama') {
@@ -97,6 +97,30 @@ export function getBlockWeightMapping(
       ffnGateWeight: `${p}.mlp.gate_proj.weight`,
       ffnUpWeight: `${p}.mlp.up_proj.weight`,
       ffnDownWeight: `${p}.mlp.down_proj.weight`,
+    };
+  }
+
+  if (architecture === 'distilbert') {
+    // DistilBERT uses transformer.layer.N with different submodule names
+    // (tensor names are expected to have the distilbert. prefix already stripped)
+    const p = `transformer.layer.${layerIndex}`;
+    return {
+      attnNormWeight: `${p}.sa_layer_norm.weight`,
+      attnNormBias: `${p}.sa_layer_norm.bias`,
+      attnQWeight: `${p}.attention.q_lin.weight`,
+      attnQBias: `${p}.attention.q_lin.bias`,
+      attnKWeight: `${p}.attention.k_lin.weight`,
+      attnKBias: `${p}.attention.k_lin.bias`,
+      attnVWeight: `${p}.attention.v_lin.weight`,
+      attnVBias: `${p}.attention.v_lin.bias`,
+      attnOutWeight: `${p}.attention.out_lin.weight`,
+      attnOutBias: `${p}.attention.out_lin.bias`,
+      ffnNormWeight: `${p}.output_layer_norm.weight`,
+      ffnNormBias: `${p}.output_layer_norm.bias`,
+      ffnUpWeight: `${p}.ffn.lin1.weight`,
+      ffnUpBias: `${p}.ffn.lin1.bias`,
+      ffnDownWeight: `${p}.ffn.lin2.weight`,
+      ffnDownBias: `${p}.ffn.lin2.bias`,
     };
   }
 
@@ -127,7 +151,7 @@ export function getBlockWeightMapping(
  */
 export function resolveBlockWeights(
   bufferManager: GPUBufferManager,
-  architecture: 'bert' | 'llama',
+  architecture: 'bert' | 'llama' | 'distilbert',
   layerIndex: number,
 ): TransformerBlockWeights {
   const mapping = getBlockWeightMapping(architecture, layerIndex);

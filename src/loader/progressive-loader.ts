@@ -4,6 +4,26 @@ import { TensorFetcher } from './tensor-fetcher.js';
 import { TensorCacheManager } from './cache-manager.js';
 import { LayerScheduler, createLayerPlan } from './layer-scheduler.js';
 
+/**
+ * Resolves a model identifier to a safetensors file URL.
+ * Accepts model IDs ("Xenova/model-name") or full URLs.
+ */
+export function resolveSafetensorsUrl(modelUrl: string): string {
+  if (modelUrl.includes('://')) {
+    // Already a URL — replace filename with model.safetensors if it points to a specific file
+    if (modelUrl.endsWith('.safetensors')) return modelUrl;
+    const url = new URL(modelUrl);
+    const pathParts = url.pathname.split('/');
+    if (pathParts[pathParts.length - 1].includes('.')) {
+      pathParts[pathParts.length - 1] = 'model.safetensors';
+      url.pathname = pathParts.join('/');
+      return url.toString();
+    }
+    return modelUrl;
+  }
+  return `https://huggingface.co/${modelUrl}/resolve/main/model.safetensors`;
+}
+
 /** Event map for ProgressiveLoader */
 export interface ProgressiveLoaderEvents {
   progress: DownloadProgress;
@@ -107,7 +127,8 @@ export class ProgressiveLoader {
       const signal = this.abortController.signal;
 
       // Step 1: Fetch and parse the safetensors header
-      this.manifest = await fetchSafetensorsHeader(this.modelUrl, { signal });
+      const safetensorsUrl = resolveSafetensorsUrl(this.modelUrl);
+      this.manifest = await fetchSafetensorsHeader(safetensorsUrl, { signal });
 
       // Step 2: Create layer plan and download schedule
       this.plan = createLayerPlan(this.manifest, this.architecture);
@@ -186,7 +207,7 @@ export class ProgressiveLoader {
           }
         }
 
-        const fetcher = new TensorFetcher(this.modelUrl, this.manifest, {
+        const fetcher = new TensorFetcher(safetensorsUrl, this.manifest, {
           concurrency: this.concurrency,
           signal,
           onProgress: (progress) => {

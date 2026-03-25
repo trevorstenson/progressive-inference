@@ -121,14 +121,14 @@ describe('layernorm kernel', () => {
     it('uses shared memory for parallel reduction', () => {
       const code = generateLayerNormShader({ useF16: false, normType: 'layernorm' });
 
-      expect(code).toContain(`var<workgroup> shared: array<f32, ${LAYERNORM_WORKGROUP_SIZE}>`);
+      expect(code).toContain(`var<workgroup> wg_scratch: array<f32, ${LAYERNORM_WORKGROUP_SIZE}>`);
     });
 
     it('computes mean in first pass', () => {
       const code = generateLayerNormShader({ useF16: false, normType: 'layernorm' });
 
       expect(code).toContain('localSum = localSum + input[rowOffset + i]');
-      expect(code).toContain('let mean = shared[0] / colsF');
+      expect(code).toContain('let mean = wg_scratch[0] / colsF');
     });
 
     it('computes variance in second pass', () => {
@@ -136,7 +136,7 @@ describe('layernorm kernel', () => {
 
       expect(code).toContain('let diff = input[rowOffset + i] - mean');
       expect(code).toContain('localVar = localVar + diff * diff');
-      expect(code).toContain('let variance = shared[0] / colsF');
+      expect(code).toContain('let variance = wg_scratch[0] / colsF');
     });
 
     it('applies scale (gamma) and bias (beta)', () => {
@@ -178,7 +178,7 @@ describe('layernorm kernel', () => {
       const code = generateLayerNormShader({ useF16: false, normType: 'rmsnorm' });
 
       expect(code).toContain('localSumSq = localSumSq + val * val');
-      expect(code).toContain('let meanSq = shared[0] / colsF');
+      expect(code).toContain('let meanSq = wg_scratch[0] / colsF');
     });
 
     it('does not compute variance or mean subtraction', () => {

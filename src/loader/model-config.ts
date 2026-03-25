@@ -24,7 +24,7 @@ export interface HuggingFaceConfig {
 
 /** Detected model architecture characteristics */
 export interface ModelArchitectureInfo {
-  family: 'llama' | 'bert' | 'vit' | 'gpt' | 'unknown';
+  family: 'llama' | 'bert' | 'distilbert' | 'vit' | 'gpt' | 'unknown';
   normType: 'rmsnorm' | 'layernorm';
   activation: 'swiglu' | 'gelu' | 'relu' | 'silu' | 'unknown';
   attentionType: 'mha' | 'gqa' | 'mqa';
@@ -42,6 +42,8 @@ export interface ParsedModelConfig {
   vocabSize: number;
   maxPositionEmbeddings: number;
   normEpsilon: number;
+  /** Label mapping from the model config (e.g., {0: "POSITIVE", 1: "NEGATIVE"}) */
+  id2label?: Record<string, string>;
 }
 
 const CONFIG_CACHE_KEY = '__config__';
@@ -69,19 +71,22 @@ export function resolveConfigUrl(modelUrl: string): string {
  * instead of num_hidden_layers) into the standard HuggingFace format.
  */
 export function normalizeConfig(raw: Record<string, unknown>): HuggingFaceConfig {
+  // Resolve hidden_size: standard → GPT-2 (n_embd) → DistilBERT (dim)
+  const hiddenSize = (raw.hidden_size ?? raw.n_embd ?? raw.dim) as number;
+
   return {
     ...raw,
-    hidden_size: (raw.hidden_size ?? raw.n_embd) as number,
-    num_hidden_layers: (raw.num_hidden_layers ?? raw.n_layer) as number,
-    num_attention_heads: (raw.num_attention_heads ?? raw.n_head) as number,
+    hidden_size: hiddenSize,
+    num_hidden_layers: (raw.num_hidden_layers ?? raw.n_layer ?? raw.n_layers) as number,
+    num_attention_heads: (raw.num_attention_heads ?? raw.n_head ?? raw.n_heads) as number,
     num_key_value_heads: raw.num_key_value_heads as number | undefined,
-    intermediate_size: (raw.intermediate_size ??
-      (raw.n_embd ? (raw.n_embd as number) * 4 : undefined)) as number,
+    intermediate_size: (raw.intermediate_size ?? raw.hidden_dim ??
+      (hiddenSize ? hiddenSize * 4 : undefined)) as number,
     vocab_size: raw.vocab_size as number,
     max_position_embeddings: (raw.max_position_embeddings ?? raw.n_positions) as
       | number
       | undefined,
-    hidden_act: (raw.hidden_act ?? raw.activation_function) as string | undefined,
+    hidden_act: (raw.hidden_act ?? raw.activation_function ?? raw.activation) as string | undefined,
     layer_norm_eps: (raw.layer_norm_eps ?? raw.layer_norm_epsilon) as number | undefined,
   } as HuggingFaceConfig;
 }
@@ -147,6 +152,7 @@ export function parseModelConfig(raw: Record<string, unknown>): ParsedModelConfi
     vocabSize: config.vocab_size,
     maxPositionEmbeddings: config.max_position_embeddings ?? 0,
     normEpsilon: config.rms_norm_eps ?? config.layer_norm_eps ?? 1e-5,
+    id2label: raw.id2label as Record<string, string> | undefined,
   };
 }
 
@@ -177,9 +183,9 @@ export function detectFamily(config: HuggingFaceConfig): ModelArchitectureInfo['
     if (lower.includes('qwen')) return 'llama';
     if (lower.includes('gemma')) return 'llama';
     if (lower.includes('phi')) return 'llama';
+    if (lower.includes('distilbert')) return 'distilbert';
     if (lower.includes('bert') && !lower.includes('roberta')) return 'bert';
     if (lower.includes('roberta')) return 'bert';
-    if (lower.includes('distilbert')) return 'bert';
     if (lower.includes('vit')) return 'vit';
     if (lower.includes('gpt')) return 'gpt';
   }
@@ -187,7 +193,8 @@ export function detectFamily(config: HuggingFaceConfig): ModelArchitectureInfo['
   // Fall back to model_type
   if (['llama', 'mistral', 'qwen2', 'gemma', 'gemma2', 'phi', 'phi3'].includes(modelType))
     return 'llama';
-  if (['bert', 'roberta', 'distilbert', 'camembert', 'xlm-roberta'].includes(modelType))
+  if (modelType === 'distilbert') return 'distilbert';
+  if (['bert', 'roberta', 'camembert', 'xlm-roberta'].includes(modelType))
     return 'bert';
   if (modelType === 'vit') return 'vit';
   if (['gpt2', 'gpt_neo', 'gpt_neox', 'gptj'].includes(modelType)) return 'gpt';
@@ -224,7 +231,7 @@ export function detectActivation(config: HuggingFaceConfig): ModelArchitectureIn
   // Default based on family when hidden_act is missing
   const family = detectFamily(config);
   if (family === 'llama') return 'swiglu';
-  if (family === 'bert' || family === 'vit' || family === 'gpt') return 'gelu';
+  if (family === 'bert' || family === 'distilbert' || family === 'vit' || family === 'gpt') return 'gelu';
 
   return 'unknown';
 }

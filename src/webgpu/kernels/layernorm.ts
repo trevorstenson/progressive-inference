@@ -54,7 +54,7 @@ export function generateLayerNormShader(options: LayerNormPipelineOptions): stri
 
 const WORKGROUP_SIZE: u32 = ${LAYERNORM_WORKGROUP_SIZE}u;
 
-var<workgroup> shared: array<${ftype}, ${LAYERNORM_WORKGROUP_SIZE}>;
+var<workgroup> wg_scratch: array<${ftype}, ${LAYERNORM_WORKGROUP_SIZE}>;
 
 @compute @workgroup_size(${LAYERNORM_WORKGROUP_SIZE}, 1, 1)
 fn main(
@@ -81,16 +81,16 @@ function generateLayerNormBody(ftype: string): string {
   for (var i = tid; i < params.cols; i = i + WORKGROUP_SIZE) {
     localSum = localSum + input[rowOffset + i];
   }
-  shared[tid] = localSum;
+  wg_scratch[tid] = localSum;
   workgroupBarrier();
 
   for (var s: u32 = WORKGROUP_SIZE / 2u; s > 0u; s = s / 2u) {
     if (tid < s) {
-      shared[tid] = shared[tid] + shared[tid + s];
+      wg_scratch[tid] = wg_scratch[tid] + wg_scratch[tid + s];
     }
     workgroupBarrier();
   }
-  let mean = shared[0] / colsF;
+  let mean = wg_scratch[0] / colsF;
   workgroupBarrier();
 
   // ---- Pass 2: compute variance via parallel reduction ----
@@ -99,16 +99,16 @@ function generateLayerNormBody(ftype: string): string {
     let diff = input[rowOffset + i] - mean;
     localVar = localVar + diff * diff;
   }
-  shared[tid] = localVar;
+  wg_scratch[tid] = localVar;
   workgroupBarrier();
 
   for (var s: u32 = WORKGROUP_SIZE / 2u; s > 0u; s = s / 2u) {
     if (tid < s) {
-      shared[tid] = shared[tid] + shared[tid + s];
+      wg_scratch[tid] = wg_scratch[tid] + wg_scratch[tid + s];
     }
     workgroupBarrier();
   }
-  let variance = shared[0] / colsF;
+  let variance = wg_scratch[0] / colsF;
   let invStd = ${ftype}(1.0) / sqrt(variance + params.epsilon);
   workgroupBarrier();
 
@@ -127,16 +127,16 @@ function generateRmsNormBody(ftype: string): string {
     let val = input[rowOffset + i];
     localSumSq = localSumSq + val * val;
   }
-  shared[tid] = localSumSq;
+  wg_scratch[tid] = localSumSq;
   workgroupBarrier();
 
   for (var s: u32 = WORKGROUP_SIZE / 2u; s > 0u; s = s / 2u) {
     if (tid < s) {
-      shared[tid] = shared[tid] + shared[tid + s];
+      wg_scratch[tid] = wg_scratch[tid] + wg_scratch[tid + s];
     }
     workgroupBarrier();
   }
-  let meanSq = shared[0] / colsF;
+  let meanSq = wg_scratch[0] / colsF;
   let invRms = ${ftype}(1.0) / sqrt(meanSq + params.epsilon);
   workgroupBarrier();
 

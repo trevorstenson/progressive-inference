@@ -7,15 +7,16 @@ import type { BackendAdapter } from '../../types.js';
 
 /** Creates a mock backend adapter with controllable behaviour */
 function createMockAdapter(overrides: Partial<BackendAdapter> = {}): BackendAdapter {
-  return {
+  const adapter: BackendAdapter = {
     ready: false,
-    load: vi.fn(async () => {}),
+    load: vi.fn(async () => { adapter.ready = true; }),
     embed: vi.fn(async (_input: string) => new Float32Array([0.1, 0.2])),
     classify: vi.fn(async (_input: string) => [{ label: 'pos', score: 0.9 }]),
     generate: vi.fn(async (_input: string) => 'generated text'),
     dispose: vi.fn(async () => {}),
     ...overrides,
   };
+  return adapter;
 }
 
 /** Creates a mock ProgressiveLoader with controllable events */
@@ -56,7 +57,7 @@ describe('CascadeOrchestrator', () => {
   beforeEach(() => {
     preview = createMockAdapter();
     full = createMockAdapter({
-      load: vi.fn(() => new Promise<void>((r) => { resolveFullLoad = r; })),
+      load: vi.fn(() => new Promise<void>((r) => { resolveFullLoad = () => { full.ready = true; r(); }; })),
     });
     loader = createMockLoader();
   });
@@ -96,7 +97,9 @@ describe('CascadeOrchestrator', () => {
     await orch.start();
     expect(orch.state).toBe('loading-full');
 
-    // Simulate full model download completing
+    // Both adapter load and loader complete are needed for transition
+    resolveFullLoad();
+    await Promise.resolve();
     loader._emit('complete');
 
     expect(orch.state).toBe('full-ready');
@@ -106,6 +109,8 @@ describe('CascadeOrchestrator', () => {
     const orch = new CascadeOrchestrator(preview, full, 'immediate', loader as never);
     await orch.start();
 
+    resolveFullLoad();
+    await Promise.resolve();
     loader._emit('complete');
 
     expect(orch.state).toBe('transitioned');
@@ -168,7 +173,9 @@ describe('CascadeOrchestrator', () => {
     const orch = new CascadeOrchestrator(preview, full, 'immediate', loader as never);
     await orch.start();
 
-    // Transition to full
+    // Transition to full (both conditions needed)
+    resolveFullLoad();
+    await Promise.resolve();
     loader._emit('complete');
     expect(orch.state).toBe('transitioned');
 
@@ -182,6 +189,8 @@ describe('CascadeOrchestrator', () => {
     await orch.start();
 
     // Graceful: full-ready doesn't immediately transition, but routing still uses full
+    resolveFullLoad();
+    await Promise.resolve();
     loader._emit('complete');
     expect(orch.state).toBe('full-ready');
 
@@ -204,6 +213,8 @@ describe('CascadeOrchestrator', () => {
     const inflightPromise = orch.route('embed', 'in-flight');
 
     // Full model becomes ready while request is in-flight
+    resolveFullLoad();
+    await Promise.resolve();
     loader._emit('complete');
     expect(orch.state).toBe('full-ready'); // should NOT be transitioned yet
 
@@ -221,6 +232,8 @@ describe('CascadeOrchestrator', () => {
     const orch = new CascadeOrchestrator(preview, full, 'graceful', loader as never);
     await orch.start();
 
+    resolveFullLoad();
+    await Promise.resolve();
     loader._emit('complete');
 
     // Allow microtask queue to flush
@@ -246,6 +259,8 @@ describe('CascadeOrchestrator', () => {
     orch.events.on('cascade:full-ready', handler);
 
     await orch.start();
+    resolveFullLoad();
+    await Promise.resolve();
     loader._emit('complete');
 
     expect(handler).toHaveBeenCalledTimes(1);
@@ -257,6 +272,8 @@ describe('CascadeOrchestrator', () => {
     orch.events.on('cascade:transition', handler);
 
     await orch.start();
+    resolveFullLoad();
+    await Promise.resolve();
     loader._emit('complete');
 
     expect(handler).toHaveBeenCalledWith({ from: 'preview', to: 'full' });
@@ -284,6 +301,8 @@ describe('CascadeOrchestrator', () => {
     orch.events.on('cascade:transition', () => events.push('transition'));
 
     await orch.start();
+    resolveFullLoad();
+    await Promise.resolve();
     loader._emit('complete');
 
     expect(events).toEqual(['preview-ready', 'full-ready', 'transition']);

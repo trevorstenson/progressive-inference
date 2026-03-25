@@ -115,13 +115,13 @@ describe('softmax kernel', () => {
     it('uses shared memory for parallel reduction', () => {
       const code = generateSoftmaxShader({ useF16: false });
 
-      expect(code).toContain(`var<workgroup> shared: array<f32, ${SOFTMAX_WORKGROUP_SIZE}>`);
+      expect(code).toContain(`var<workgroup> wg_scratch: array<f32, ${SOFTMAX_WORKGROUP_SIZE}>`);
     });
 
     it('uses shared memory with f16 type for fp16 variant', () => {
       const code = generateSoftmaxShader({ useF16: true });
 
-      expect(code).toContain(`var<workgroup> shared: array<f16, ${SOFTMAX_WORKGROUP_SIZE}>`);
+      expect(code).toContain(`var<workgroup> wg_scratch: array<f16, ${SOFTMAX_WORKGROUP_SIZE}>`);
     });
 
     it('implements two-pass algorithm (max then exp/normalize)', () => {

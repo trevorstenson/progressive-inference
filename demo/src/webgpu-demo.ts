@@ -351,45 +351,35 @@ function resetStandardPanel(): void {
 // ── Config ──────────────────────────────────────────────────────────
 function getWebGPUConfig(): ProgressiveModelConfig {
   const task = taskSelect.value;
+  // Use original HuggingFace models (not Xenova) because the WebGPU progressive
+  // pipeline needs safetensors files. Xenova models only have ONNX files.
   if (task === 'embeddings') {
     return {
       task: 'feature-extraction',
-      preview: { backend: 'webgpu', model: 'Xenova/all-MiniLM-L6-v2' },
-      full: { backend: 'webgpu', model: 'Xenova/all-MiniLM-L6-v2' },
+      preview: { backend: 'webgpu', model: 'sentence-transformers/all-MiniLM-L6-v2' },
+      full: { backend: 'webgpu', model: 'sentence-transformers/all-MiniLM-L6-v2' },
       cascade: { strategy: 'immediate' },
     };
   }
   if (task === 'generation') {
     return {
       task: 'text-generation',
-      preview: { backend: 'webgpu', model: 'Xenova/gpt2' },
-      full: { backend: 'webgpu', model: 'Xenova/gpt2' },
+      preview: { backend: 'webgpu', model: 'openai-community/gpt2' },
+      full: { backend: 'webgpu', model: 'openai-community/gpt2' },
       cascade: { strategy: 'immediate' },
     };
   }
   return {
     task: 'text-classification',
-    preview: { backend: 'webgpu', model: 'Xenova/distilbert-base-uncased-finetuned-sst-2-english' },
-    full: { backend: 'webgpu', model: 'Xenova/distilbert-base-uncased-finetuned-sst-2-english' },
+    preview: { backend: 'webgpu', model: 'lxyuan/distilbert-base-multilingual-cased-sentiments-student' },
+    full: { backend: 'webgpu', model: 'lxyuan/distilbert-base-multilingual-cased-sentiments-student' },
     cascade: { strategy: 'immediate' },
   };
 }
 
-function getStandardConfig(): { model: string; task: string } {
-  const task = taskSelect.value;
-  if (task === 'embeddings') {
-    return { model: 'Xenova/all-MiniLM-L6-v2', task: 'feature-extraction' };
-  }
-  if (task === 'generation') {
-    return { model: 'Xenova/gpt2', task: 'text-generation' };
-  }
-  return { model: 'Xenova/distilbert-base-uncased-finetuned-sst-2-english', task: 'text-classification' };
-}
-
 // ── Progressive runner ──────────────────────────────────────────────
-async function runProgressive(inputText: string): Promise<void> {
+async function runProgressive(model: ProgressiveModel, inputText: string): Promise<void> {
   const config = getWebGPUConfig();
-  const model = new ProgressiveModel(config);
   const startTime = performance.now();
   let firstResultReceived = false;
   let downloadStartTime: number | null = null;
@@ -451,10 +441,6 @@ async function runProgressive(inputText: string): Promise<void> {
     if (pct % 10 === 0 || pct === 100) {
       logEvent('progress', 'download:progress', `${pct}% \u2014 ${loaded}/${total} \u2014 ${progress.layersReady}/${progress.layersTotal} layers`);
     }
-
-    // Also update standard panel progress (same download, standard just waits)
-    stdProgressBar.style.width = `${pct}%`;
-    stdProgressText.textContent = `${pct}%`;
   });
 
   // ── Event: layer:ready ──
@@ -600,37 +586,42 @@ async function runProgressive(inputText: string): Promise<void> {
     logEvent('error', 'error', (err as Error).message);
   } finally {
     await new Promise(r => setTimeout(r, 1000));
-    await model.dispose();
-    logEvent('info', 'webgpu:done', 'Model disposed');
+    logEvent('info', 'webgpu:done', 'Progressive panel complete');
   }
 }
 
-// ── Standard runner (waits for full download) ───────────────────────
-async function runStandard(inputText: string): Promise<void> {
-  const { model: modelId, task } = getStandardConfig();
+// ── Standard runner (waits for full download, same model) ───────────
+async function runStandard(model: ProgressiveModel, inputText: string): Promise<void> {
+  const task = taskSelect.value;
   const startTime = performance.now();
 
-  stdStatus.textContent = 'Downloading full model...';
+  stdStatus.textContent = 'Waiting for full download...';
   stdStatus.className = 'status-value status-loading';
   setBadge(stdBadge, 'Downloading', 'loading');
   stdTimerInterval = startTimer(stdTimer, startTime);
   waitingMessage.style.display = 'flex';
 
-  logEvent('info', 'standard:start', `Waiting for full download: ${modelId}`);
+  logEvent('info', 'standard:start', 'Same model \u2014 waiting for 100% download before inference');
+
+  // Track download progress (shared download with progressive panel)
+  model.on('download:progress', (progress: DownloadProgress) => {
+    const pct = Math.round(progress.percent * 100);
+    stdProgressBar.style.width = `${pct}%`;
+    stdProgressText.textContent = `${pct}%`;
+  });
 
   try {
-    const transformers = await import('@huggingface/transformers');
-    const pipeline = transformers.pipeline;
-
-    const pipe = (await pipeline(task, modelId, {
-      progress_callback: (progress: { progress?: number; status?: string }) => {
-        if (typeof progress.progress === 'number') {
-          const pct = Math.round(progress.progress);
-          stdProgressBar.style.width = `${pct}%`;
-          stdProgressText.textContent = `${pct}%`;
-        }
-      },
-    })) as (input: string, options?: Record<string, unknown>) => Promise<unknown>;
+    // Wait for the full model to be ready (all layers downloaded + adapter loaded)
+    await new Promise<void>((resolve, reject) => {
+      if (model.state === 'full-ready' || model.state === 'transitioned') {
+        resolve();
+        return;
+      }
+      model.on('cascade:full-ready', () => resolve());
+      model.on('cascade:transition', () => resolve());
+      // Safety: reject if progressive panel errors out without ever reaching full-ready
+      setTimeout(() => reject(new Error('Timed out waiting for full download')), 120_000);
+    });
 
     stdProgressBar.style.width = '100%';
     stdProgressText.textContent = '100%';
@@ -641,40 +632,41 @@ async function runStandard(inputText: string): Promise<void> {
 
     logEvent('info', 'standard:loaded', 'Model fully downloaded, now running inference');
 
-    if (task === 'feature-extraction') {
-      const output = await pipe(inputText, { pooling: 'mean', normalize: true });
+    // Run inference using the same model with all layers
+    if (task === 'embeddings') {
+      const result = await model.embed(inputText);
       if (stdTimerInterval) stopTimer(stdTimerInterval, stdTimer, startTime);
       stdTimerInterval = null;
-      const embedding = new Float32Array((output as { data: ArrayLike<number> }).data);
+      const embedding = result.result as Float32Array;
       const dims = embedding.length;
       const preview = Array.from(embedding.slice(0, 5)).map(v => v.toFixed(4)).join(', ');
       stdResult.innerHTML = `
         <div class="result-content">
-          <span class="result-tag result-tag-full">Full model</span>
+          <span class="result-tag result-tag-full">Full Model</span>
           <div class="result-data">
             <div><strong>Dimensions:</strong> ${dims}</div>
             <div><strong>Values:</strong> [${preview}, ...]</div>
           </div>
         </div>
       `;
-    } else if (task === 'text-generation') {
-      const output = (await pipe(inputText, { max_new_tokens: 50 })) as { generated_text: string }[];
+    } else if (task === 'generation') {
+      const result = await model.generate(inputText, { maxTokens: 50 });
       if (stdTimerInterval) stopTimer(stdTimerInterval, stdTimer, startTime);
       stdTimerInterval = null;
-      const text = output[0]?.generated_text ?? '';
       stdResult.innerHTML = `
         <div class="result-content">
-          <span class="result-tag result-tag-full">Full model</span>
+          <span class="result-tag result-tag-full">Full Model</span>
           <div class="result-data">
-            <div class="wg-generated-text">${escapeHtml(text)}</div>
+            <div class="wg-generated-text">${escapeHtml(result.result as string)}</div>
           </div>
         </div>
       `;
     } else {
-      const output = (await pipe(inputText)) as { label: string; score: number }[];
+      const result = await model.classify(inputText);
       if (stdTimerInterval) stopTimer(stdTimerInterval, stdTimer, startTime);
       stdTimerInterval = null;
-      const rows = output.slice(0, 5).map(l => `
+      const labels = result.result as { label: string; score: number }[];
+      const rows = labels.slice(0, 5).map(l => `
         <div class="label-row">
           <span class="label-name">${l.label}</span>
           <div class="label-bar-container">
@@ -685,7 +677,7 @@ async function runStandard(inputText: string): Promise<void> {
       `).join('');
       stdResult.innerHTML = `
         <div class="result-content">
-          <span class="result-tag result-tag-full">Full model</span>
+          <span class="result-tag result-tag-full">Full Model</span>
           <div class="result-data">${rows}</div>
         </div>
       `;
@@ -722,11 +714,14 @@ startBtn.addEventListener('click', async () => {
   runStartTime = performance.now();
 
   const inputText = textInput.value.trim() || 'This movie was absolutely fantastic and I loved every minute of it';
-  logEvent('info', 'session:start', `Input: "${inputText.slice(0, 60)}${inputText.length > 60 ? '...' : ''}"`);
+  const config = getWebGPUConfig();
+  const model = new ProgressiveModel(config);
+  logEvent('info', 'session:start', `Model: ${config.full.model} | Input: "${inputText.slice(0, 60)}${inputText.length > 60 ? '...' : ''}"`);
 
-  // Run both simultaneously
-  await Promise.allSettled([runProgressive(inputText), runStandard(inputText)]);
+  // Run both simultaneously — same model, same download, different inference timing
+  await Promise.allSettled([runProgressive(model, inputText), runStandard(model, inputText)]);
 
+  await model.dispose();
   logEvent('info', 'session:complete', `Total time: ${formatTime(performance.now() - runStartTime)}`);
 
   running = false;

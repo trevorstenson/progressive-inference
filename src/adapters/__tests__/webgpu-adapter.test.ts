@@ -376,7 +376,12 @@ describe('WebGPUAdapter', () => {
     });
 
     it('subscribes to loader layer:ready events', async () => {
-      setupDefaultMocks(deviceResult);
+      const mocks = setupDefaultMocks(deviceResult);
+      // hasTensor must return true for all required weights so load() doesn't block
+      const requiredWeights = new Set(['model.embed_tokens.weight', 'model.norm.weight']);
+      mocks.mockBufMgr.hasTensor.mockImplementation(
+        (name: string) => requiredWeights.has(name),
+      );
       const loader = createMockLoader();
       const adapter = new WebGPUAdapter({
         model: 'test-model',
@@ -391,6 +396,11 @@ describe('WebGPUAdapter', () => {
   describe('onLayerReady', () => {
     it('uploads tensors to buffer manager', async () => {
       const mocks = setupDefaultMocks(deviceResult);
+      // hasTensor must return true for all required weights so load() doesn't block
+      const requiredWeights = new Set(['model.embed_tokens.weight', 'model.norm.weight']);
+      mocks.mockBufMgr.hasTensor.mockImplementation(
+        (name: string) => requiredWeights.has(name),
+      );
       const loader = createMockLoader();
       const adapter = new WebGPUAdapter({
         model: 'test-model',

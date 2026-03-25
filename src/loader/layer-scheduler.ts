@@ -63,7 +63,10 @@ export class LayerScheduler {
       if (isEmbeddingLayer(layerName)) {
         this.tiers.set(layerName, 0);
       } else if (isTaskHead(layerName)) {
-        this.tiers.set(layerName, 2);
+        // Task heads (classifier, lm_head, final norm) are small and essential
+        // for producing any output via the early-exit head. Download them
+        // alongside embeddings so progressive inference can start ASAP.
+        this.tiers.set(layerName, 0);
       } else {
         // Transformer blocks — classify as tier 1 (first 25%) or tier 3 (rest)
         this.tiers.set(layerName, 3);
@@ -132,24 +135,40 @@ function getLayerName(tensorName: string, architecture: 'bert' | 'llama' | 'vit'
 }
 
 function getBertLayerName(name: string): string {
+  // Strip known model-specific prefixes (distilbert., bert., roberta.)
+  const stripped = stripModelPrefixForPlan(name);
+
   // embeddings.*
-  if (name.includes('embeddings.') || name.startsWith('embeddings')) {
+  if (stripped.includes('embeddings.') || stripped.startsWith('embeddings')) {
     return 'embeddings';
   }
-  // encoder.layer.N.*
-  const blockMatch = name.match(/encoder\.layer\.(\d+)/);
+  // encoder.layer.N.* (standard BERT) or transformer.layer.N.* (DistilBERT)
+  const blockMatch = stripped.match(/(?:encoder|transformer)\.layer\.(\d+)/);
   if (blockMatch) {
-    return `encoder.layer.${blockMatch[1]}`;
+    // Normalize to the prefix found in the stripped name
+    const prefix = stripped.startsWith('transformer.') ? 'transformer' : 'encoder';
+    return `${prefix}.layer.${blockMatch[1]}`;
   }
-  // classifier.* or pooler.*
-  if (name.includes('classifier') || name.startsWith('classifier')) {
+  // classifier.* or pooler.* or pre_classifier.*
+  if (stripped.includes('classifier') || stripped.startsWith('classifier') || stripped.startsWith('pre_classifier')) {
     return 'classifier';
   }
-  if (name.includes('pooler') || name.startsWith('pooler')) {
+  if (stripped.includes('pooler') || stripped.startsWith('pooler')) {
     return 'pooler';
   }
   // Catch-all
   return 'other';
+}
+
+const KNOWN_PREFIXES = ['distilbert.', 'bert.', 'roberta.'];
+
+function stripModelPrefixForPlan(name: string): string {
+  for (const prefix of KNOWN_PREFIXES) {
+    if (name.startsWith(prefix)) {
+      return name.slice(prefix.length);
+    }
+  }
+  return name;
 }
 
 function getLlamaLayerName(name: string): string {

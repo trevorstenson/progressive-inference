@@ -258,7 +258,7 @@ export class ProgressiveModel {
         this.qualityTracker = new QualityTracker(this.taskToQualityTask());
         return new WebGPUAdapter({
           model: config.model,
-          task: config.task as WebGPUAdapterOptions['task'],
+          task: (config.task ?? this.config.task) as WebGPUAdapterOptions['task'],
           loader: this.loader ?? undefined,
         });
       default:
